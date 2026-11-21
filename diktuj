@@ -13,31 +13,43 @@ Použití:
 
 Nahrávky se ukládají po 10minutových segmentech (OGG/Opus) a zůstávají na disku,
 takže se při výpadku sítě nebo limitu API nic neztratí.
-Přepis: lokálně přes whisper-ctranslate2 (výchozí), nebo přes Groq API, nebo obojí (backend = auto).
+
+Nahrávky z telefonu přepisuje diktuj-lokal (Whisper + rozlišení mluvčích + úprava textu přes Ollama):
+po přijetí se jednou zeptá okénkem (počet mluvčích, Enter = přepsat), pak už vše běží samo.
+Přepisy se řadí do fronty – nikdy neběží dva najednou (kvůli RAM).
+Telefon najde počítač v síti sám (UDP na stejném portu), stav přepisu si zjišťuje přes /status.
+
+Přepis vlastních nahrávek z klávesové zkratky: whisper-ctranslate2 (výchozí), Groq API, nebo obojí.
 Jen standardní knihovna Pythonu + ffmpeg.
 """
 import configparser
 import datetime as dt
+import fcntl
+import hashlib
 import hmac
 import json
 import mimetypes
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 HOME = Path.home()
-CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "diktuj" / "config.ini"
-STATE_DIR = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local" / "share")) / "diktuj"
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "diktuj" / "config.ini"
+STATE_DIR = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share") / "diktuj"
 SESSIONS_DIR = STATE_DIR / "sessions"
 CURRENT = STATE_DIR / "current.json"
 
@@ -64,11 +76,21 @@ DEFAULTS = {
     "listen_port": "8765",
     # confirm: dialog = zeptá se okénkem, auto = přepíše hned, notify = jen upozorní
     "confirm": "dialog",
+    # nahrávky z telefonu: diktuj-lokal (doporučeno) | stejné jako backend výše
+    "phone_backend": "diktuj-lokal",
+    "diktuj_lokal_cmd": "diktuj-lokal",
+    "diktuj_lokal_args": "",        # např. --names "Petr,Jana" --no-summary
+    "speakers": "2",                # předvolený počet mluvčích v okénku (a při confirm = auto)
+    "memory_max": "",               # např. 5G – limit RAM pro přepis (systemd-run), prázdné = bez limitu
+    "name": "",                     # jméno počítače v telefonu, prázdné = hostname
 }
 
 SESSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
-SEG_RE = re.compile(r"^seg_\d{3}\.(ogg|m4a)$")
-MAX_SEG_BYTES = 200 * 1024 * 1024
+AUDIO_EXTS = ("ogg", "m4a", "mp3", "wav", "opus", "flac", "aac", "3gp", "amr", "webm")
+SEG_RE = re.compile(r"^seg_\d{3}\.(" + "|".join(AUDIO_EXTS) + r")$")
+MAX_SEG_BYTES = 1024 * 1024 * 1024  # i dlouhé nahrávky sdílené z jiné aplikace
+QUEUE_LOCK = STATE_DIR / "prepis.lock"
+DISCOVERY_MAGIC = b"DIKTUJ?"
 
 
 def load_config():
@@ -241,12 +263,31 @@ def transcribe_file(cfg, path, prev_text):
 
 
 def seg_files(sess):
-    return sorted(list(Path(sess).glob("seg_*.ogg")) + list(Path(sess).glob("seg_*.m4a")),
-                  key=lambda p: p.name)
+    return sorted((p for p in Path(sess).glob("seg_*") if SEG_RE.match(p.name)), key=lambda p: p.name)
 
 
 def is_done(sess):
-    return (sess / "done").exists()
+    return (Path(sess) / "done").exists()
+
+
+# stav nahrávky z telefonu: waiting (okénko) | postponed | queued | running | done | failed
+def set_state(sess, state):
+    f = Path(sess) / "state"
+    tmp = f.with_name("state.tmp")
+    tmp.write_text(state)
+    tmp.replace(f)
+
+
+def get_state(sess):
+    sess = Path(sess)
+    if is_done(sess):
+        return "done"
+    try:
+        return (sess / "state").read_text().strip() or "received"
+    except FileNotFoundError:
+        if (sess / "received").exists():
+            return "received"
+        return "incoming" if (sess / "incoming").exists() else "unknown"
 
 
 def pending_sessions():
@@ -256,7 +297,7 @@ def pending_sessions():
     active = Path(cur["session"]) if cur else None
     return [s for s in sorted(SESSIONS_DIR.iterdir())
             if s.is_dir() and s != active and not is_done(s) and not (s / "incoming").exists()
-            and seg_files(s)]
+            and get_state(s) not in ("queued", "running") and seg_files(s)]
 
 
 def transcribe_groq(cfg, todo):
@@ -366,10 +407,19 @@ class Receiver(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self):
-        if self.path == "/ping" and self._auth():
-            self._reply(200, "diktuj")
-        elif self.path != "/ping":
-            self._reply(404, "nenalezeno")
+        url = urlparse(self.path)
+        if url.path not in ("/ping", "/status"):
+            return self._reply(404, "nenalezeno")
+        if not self._auth():
+            return
+        if url.path == "/ping":
+            return self._reply(200, "diktuj")
+        names = [n for n in parse_qs(url.query).get("s", [""])[0].split(",") if SESSION_RE.match(n)][:50]
+        states = {}
+        for n in names:
+            sess = SESSIONS_DIR / n
+            states[n] = get_state(sess) if sess.is_dir() else "unknown"
+        self._reply(200, json.dumps(states), "application/json")
 
     def do_PUT(self):
         if not self._auth():
@@ -428,6 +478,7 @@ class Receiver(BaseHTTPRequestHandler):
             return self._reply(409, json.dumps({"missing": missing}), "application/json")
         (sess / "received").touch()
         (sess / "incoming").unlink(missing_ok=True)
+        set_state(sess, "waiting")
         self._reply(200)
         print(f"[diktuj-receiver] přijata nahrávka {session}", file=sys.stderr, flush=True)
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "_ask", str(sess)],
@@ -435,11 +486,44 @@ class Receiver(BaseHTTPRequestHandler):
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def machine_id():
+    try:
+        raw = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        raw = socket.gethostname()
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+
+def display_name(cfg):
+    return cfg.get("name") or socket.gethostname()
+
+
+def discovery_loop(cfg):
+    """Odpovídá telefonu, který v síti hledá počítače (UDP broadcast "DIKTUJ?"). Neprozradí token."""
+    port = int(cfg["listen_port"])
+    reply = json.dumps({"diktuj": 1, "name": display_name(cfg), "port": port, "id": machine_id()}).encode()
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", port))
+    except OSError as e:
+        print(f"[diktuj-receiver] hledání v síti nejde spustit: {e}", file=sys.stderr, flush=True)
+        return
+    while True:
+        try:
+            data, addr = sock.recvfrom(64)
+            if data.strip() == DISCOVERY_MAGIC:
+                sock.sendto(reply, addr)
+        except OSError:
+            time.sleep(1)
+
+
 def cmd_receive(cfg):
     if not cfg["token"]:
         print("Chybí token. Spusť 'diktuj token' a pak to zkus znovu.", file=sys.stderr)
         return 1
     SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    threading.Thread(target=discovery_loop, args=(cfg,), daemon=True).start()
     Receiver.cfg = cfg
     server = ThreadingHTTPServer(("0.0.0.0", int(cfg["listen_port"])), Receiver)
     server.daemon_threads = True
@@ -471,13 +555,15 @@ def cmd_token(cfg):
         CONFIG_PATH.write_text(text.rstrip("\n") + f"\ntoken = {token}\n", encoding="utf-8")
         os.chmod(CONFIG_PATH, 0o600)
         print("Token vytvořen a uložen do", CONFIG_PATH)
+    print("Jméno:  ", display_name(cfg))
     print("Token:  ", token)
     ips = local_ips()
     for ip in ips:
         print(f"Adresa: {ip}:{cfg['listen_port']}")
     if not ips:
         print(f"Adresa: <IP tohoto počítače>:{cfg['listen_port']}")
-    print("Obojí zadej v aplikaci Diktuj v telefonu (token jde zkopírovat přes schránku KDE Connect).")
+    print("V aplikaci Diktuj klepni na + → Najít v síti a vlož token (jde zkopírovat přes schránku KDE Connect).")
+    print("Adresu stačí zadat ručně, jen když hledání v síti nic nenajde.")
     return 0
 
 
@@ -497,50 +583,176 @@ def session_summary(sess):
     return f"{length}, {len(segs)} segment(ů)"
 
 
-def ask_dialog(text):
+GRUV = {"bg": "#282828", "bg1": "#3c3836", "bg2": "#504945", "fg": "#ebdbb2", "fg4": "#a89984",
+        "orange": "#fe8019", "green": "#b8bb26", "red": "#fb4934"}
+
+
+def _round_rect(cv, x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2,
+           x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+def _pill(parent, text, w, h, bg, fg, command, bold=False):
+    """Tlačítko se zaoblenými rohy (Tk je samo neumí)."""
     import tkinter as tk
-    result = {"ok": False}
+    cv = tk.Canvas(parent, width=w, height=h, bg=GRUV["bg"], highlightthickness=0, cursor="hand2")
+    shape = _round_rect(cv, 1, 1, w - 1, h - 1, min(14, h // 2), fill=bg, outline=bg)
+    label = cv.create_text(w // 2, h // 2, text=text, fill=fg, font=("sans", 11, "bold" if bold else "normal"))
+    cv.bind("<Button-1>", lambda e: command())
+
+    def recolor(new_bg, new_fg):
+        cv.itemconfigure(shape, fill=new_bg, outline=new_bg)
+        cv.itemconfigure(label, fill=new_fg)
+
+    cv.recolor = recolor
+    return cv
+
+
+def ask_dialog(title, info, default_speakers):
+    """Gruvbox okénko: počet mluvčích (1–5, klávesy 1–5) a Přepsat (Enter) / Později (Esc).
+    Vrací počet mluvčích, nebo None (později)."""
+    import tkinter as tk
+    g = GRUV
+    result = {"n": None}
+    chosen = {"n": max(1, min(5, default_speakers))}
     root = tk.Tk()
     root.title("diktuj")
+    root.configure(bg=g["bg"])
     root.attributes("-topmost", True)
-    tk.Label(root, text=text, justify="left", padx=22, pady=16, font=("sans", 11)).pack()
-    frame = tk.Frame(root)
-    frame.pack(pady=(0, 16))
+    root.resizable(False, False)
+    tk.Label(root, text=title, bg=g["bg"], fg=g["fg"], font=("sans", 14, "bold")).pack(anchor="w", padx=24, pady=(20, 2))
+    tk.Label(root, text=info, bg=g["bg"], fg=g["fg4"], font=("sans", 10), justify="left").pack(anchor="w", padx=24)
+    tk.Label(root, text="Kolik lidí mluví?", bg=g["bg"], fg=g["fg"], font=("sans", 11)).pack(anchor="w", padx=24, pady=(18, 6))
+    row = tk.Frame(root, bg=g["bg"])
+    row.pack(anchor="w", padx=22)
+    chips = {}
+
+    def pick(n):
+        chosen["n"] = n
+        for k, c in chips.items():
+            c.recolor(g["orange"] if k == n else g["bg1"], g["bg"] if k == n else g["fg"])
+
+    for n in range(1, 6):
+        chips[n] = _pill(row, str(n), 44, 36, g["bg1"], g["fg"], lambda n=n: pick(n), bold=True)
+        chips[n].pack(side="left", padx=2)
+    pick(chosen["n"])
+    tk.Label(root, text="1 = bez označení mluvčích", bg=g["bg"], fg=g["fg4"], font=("sans", 9)).pack(anchor="w", padx=24, pady=(4, 0))
 
     def yes():
-        result["ok"] = True
+        result["n"] = chosen["n"]
         root.destroy()
 
-    tk.Button(frame, text="Přepsat teď", width=14, command=yes).pack(side="left", padx=6)
-    tk.Button(frame, text="Později", width=14, command=root.destroy).pack(side="left", padx=6)
+    btns = tk.Frame(root, bg=g["bg"])
+    btns.pack(fill="x", padx=22, pady=(20, 20))
+    _pill(btns, "Přepsat  ⏎", 150, 40, g["green"], g["bg"], yes, bold=True).pack(side="left", padx=2)
+    _pill(btns, "Později", 110, 40, g["bg1"], g["fg"], root.destroy).pack(side="left", padx=8)
     root.bind("<Return>", lambda e: yes())
+    root.bind("<KP_Enter>", lambda e: yes())
     root.bind("<Escape>", lambda e: root.destroy())
+    for n in range(1, 6):
+        root.bind(str(n), lambda e, n=n: pick(n))
+    root.update_idletasks()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
     root.focus_force()
     root.mainloop()
-    return result["ok"]
+    return result["n"]
+
+
+def queue_job(cfg, sess, speakers):
+    """Spustí přepis jako samostatnou user jednotku (přežije restart přijímače, volitelný limit RAM)."""
+    set_state(sess, "queued")
+    job = [sys.executable, os.path.abspath(__file__), "_job", str(sess), str(speakers)]
+    if shutil.which("systemd-run"):
+        unit = f"diktuj-prepis-{Path(sess).name}-{int(time.time())}"
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
+               "-p", "Nice=19", "-p", "IOSchedulingClass=idle"]
+        if cfg.get("memory_max"):
+            cmd += ["-p", f"MemoryMax={cfg['memory_max']}", "-p", "MemorySwapMax=0"]
+        if subprocess.run(cmd + job, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    subprocess.Popen(job, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def cmd_job(cfg, sess, speakers):
+    """Přepis jedné nahrávky přes diktuj-lokal; fronta = zámek, takže nikdy neběží dva přepisy najednou."""
+    sess = Path(sess)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(QUEUE_LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            notify(cfg, "Přepis ve frontě", f"{sess.name} – začne po dokončení předchozího")
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if is_done(sess):
+            return 0
+        set_state(sess, "running")
+        exe = shutil.which(cfg["diktuj_lokal_cmd"]) or cfg["diktuj_lokal_cmd"]
+        cmd = [exe, "--speakers", str(speakers), *shlex.split(cfg.get("diktuj_lokal_args", "")), "run", str(sess)]
+        log_path = sess / "diktuj-lokal.log"
+        try:
+            with open(log_path, "ab") as log:
+                log.write(f"\n=== {dt.datetime.now():%Y-%m-%d %H:%M:%S} {shlex.join(cmd)}\n".encode())
+                log.flush()
+                rc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log).returncode
+        except OSError as e:
+            notify(cfg, "diktuj: přepis nejde spustit", f"{e} – je nainstalovaný diktuj-lokal?")
+            set_state(sess, "failed")
+            return 1
+        if rc != 0:
+            set_state(sess, "failed")
+            notify(cfg, "diktuj: přepis selhal", f"viz {log_path}; znovu: diktuj inbox")
+            return rc
+        out = ""
+        for line in reversed(log_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            m = re.match(r"Hotovo: (.+?) \(trvalo", line)
+            if m:
+                out = m.group(1)
+                break
+        (sess / "done").write_text(out or "diktuj-lokal")
+        set_state(sess, "done")
+        return 0
 
 
 def cmd_ask(cfg, sess):
-    """Zeptá se, jestli nahrávku přepsat (jedno kliknutí), a případně přepis spustí."""
+    """Jediné potvrzení: okénko s počtem mluvčích; pak přepis běží sám až do konce."""
     sess = Path(sess)
     if is_done(sess):
         return 0
     os.environ.setdefault("DISPLAY", ":0")
     mode = cfg["confirm"].lower()
-    text = f"Nová nahrávka z telefonu\n{sess.name}\n{session_summary(sess)}\n\nPřepsat teď?"
+    use_lokal = cfg["phone_backend"].lower() == "diktuj-lokal"
+    try:
+        default_n = int(cfg["speakers"])
+    except ValueError:
+        default_n = 2
     if mode == "auto":
-        go = True
+        n = default_n
     elif mode == "notify":
+        set_state(sess, "postponed")
         notify(cfg, "Nová nahrávka z telefonu", f"{session_summary(sess)} — spusť: diktuj inbox")
         return 0
     else:
+        set_state(sess, "waiting")
         try:
-            go = ask_dialog(text)
+            if use_lokal:
+                n = ask_dialog("Nová nahrávka z telefonu", f"{sess.name}  ·  {session_summary(sess)}", default_n)
+            else:
+                n = 1 if ask_dialog("Nová nahrávka z telefonu", f"{sess.name}  ·  {session_summary(sess)}", 1) else None
         except Exception as e:  # bez grafiky nebo bez tkinter
+            set_state(sess, "postponed")
             notify(cfg, "Nová nahrávka z telefonu", f"okno nejde zobrazit ({e}); spusť: diktuj inbox")
             return 0
-    if not go:
+    if n is None:
+        set_state(sess, "postponed")
         notify(cfg, "Přepis odložen", "spustíš ho příkazem: diktuj inbox")
+        return 0
+    if use_lokal:
+        notify(cfg, "Přepis spuštěn", f"{sess.name}, mluvčích: {n} – dál už vše poběží samo")
+        queue_job(cfg, sess, n)
         return 0
     notify(cfg, "Přepisuji…", sess.name)
     return transcribe_session(cfg, sess)
@@ -578,6 +790,8 @@ def main(argv):
         return cmd_inbox(cfg)
     if cmd == "_ask" and len(argv) > 2:
         return cmd_ask(cfg, argv[2])
+    if cmd == "_job" and len(argv) > 3:
+        return cmd_job(cfg, argv[2], argv[3])
     if cmd == "_transcribe" and len(argv) > 2:
         return transcribe_session(cfg, argv[2])
     print(__doc__)

@@ -11,8 +11,8 @@ android {
         applicationId = "cz.dl.diktuj"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0"
     }
 
     // Pevný podpisový klíč, aby šla appka aktualizovat přes sebe (každé sestavení má stejný podpis).

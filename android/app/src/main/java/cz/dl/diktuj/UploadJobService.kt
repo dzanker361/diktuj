@@ -8,7 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 
 /**
- * Odešle nahrávky na Arch, jakmile je telefon na neměřené Wi-Fi. Když Arch zrovna není dosažitelný,
+ * Odešle nahrávky na počítač, jakmile je telefon na neměřené Wi-Fi. Když počítač zrovna není dosažitelný,
  * zkusí to za pár minut znovu (dokud je nějaká nahrávka neodeslaná).
  */
 class UploadJobService : JobService() {
@@ -19,9 +19,13 @@ class UploadJobService : JobService() {
         cancelled = false
         Thread({
             val r = Uploader.uploadAll(this) { cancelled }
+            val pc = Profiles.selected(this)?.name
             when (r) {
-                Uploader.Result.AUTH_ERROR -> Notify.post(this, 3, "Diktuj", "Arch odmítl token – zkontroluj ho v aplikaci")
-                Uploader.Result.NO_CONFIG -> Notify.post(this, 3, "Diktuj", "Vyplň v aplikaci adresu Archu a token")
+                Uploader.Result.DONE ->
+                    Notify.post(this, 3, "Nahrávka je na počítači", "Na počítači jen potvrď přepis")
+                Uploader.Result.AUTH_ERROR ->
+                    Notify.post(this, 3, "Diktuj", Uploader.message(r, pc) + " – zkontroluj ho v aplikaci")
+                Uploader.Result.NO_CONFIG -> Notify.post(this, 3, "Diktuj", "Přidej v aplikaci počítač")
                 else -> {}
             }
             jobFinished(params, false)

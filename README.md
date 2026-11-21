@@ -1,98 +1,95 @@
 # Diktuj
 
-Diktování v češtině pro Arch Linux a Android.
-
-- **Telefon** jen nahrává (i se zamčenou obrazovkou) a po nahrávce sám pošle zvuk přes domácí Wi-Fi na Arch.
-- **Arch** zvuk přijme, zeptá se okénkem „Přepsat teď?“ a po jednom kliknutí ho přepíše lokálně
-  (`whisper-ctranslate2`, zdarma, offline).
-- Na Archu jde nahrávat i přímo klávesovou zkratkou.
-
-Texty: `~/Diktovani/RRRR-MM-DD_HH-MM-SS.txt`. Audio zůstává v `~/.local/share/diktuj/sessions/`.
+Nahrávání v telefonu → automatický přepis na počítači s Arch Linuxem. Lokálně a zdarma.
 
 ```
-telefon ──(Wi-Fi, HTTP + token)──▶ diktuj receive ──▶ okno „Přepsat teď?“ ──▶ whisper ──▶ ~/Diktovani/*.txt
+telefon ──(Wi-Fi)──▶ diktuj receive ──▶ okénko „Kolik lidí mluví?“ ──▶ diktuj-lokal ──▶ ~/Diktovani/_prepsane/prepis_*.md
+  ● jedno tlačítko       (port 8765)        (jediné potvrzení, Enter)     Whisper + mluvčí + Ollama
 ```
 
-## 1) Arch: instalace
+- **Telefon**: jedno velké tlačítko nahrává (i se zamčenou obrazovkou). Po zastavení se nahrávka sama
+  pošle na vybraný počítač. Aplikace si pamatuje **více počítačů** (např. Stolní a Notebook) a v síti je
+  najde sama. Ručně se vkládá jen token, a to jen jednou. Když se počítači změní IP adresa, aplikace ho
+  dohledá sama. U každé nahrávky ukazuje stav: čeká na odeslání → potvrď na počítači → ve frontě →
+  přepisuje se → hotovo.
+- **Nahrávky z jiných aplikací** (diktafon, WhatsApp…): Sdílet → Diktuj.
+- **Počítač**: po přijetí se jednou zeptá okénkem (počet mluvčích 1–5, Enter = přepsat). Pak už vše
+  proběhne samo: přepis, rozlišení mluvčích, úprava textu a shrnutí. Přepisy se řadí do fronty, takže
+  nikdy neběží dva najednou.
+
+## 1) Počítač (udělej na každém počítači, kam chceš posílat)
+
+Předpoklad: `diktuj-lokal` je nainstalovaný a funguje (viz hlavička `arch/diktuj-lokal`).
+Novější verze je v této složce: `arch/diktuj-lokal`.
 
 ```bash
-sudo pacman -S --needed ffmpeg tk libnotify     # tk = okno "Přepsat teď?", libnotify = notifikace
+sudo pacman -S --needed ffmpeg tk libnotify
 mkdir -p ~/.local/bin ~/.config/diktuj ~/.config/systemd/user
-cp arch/diktuj ~/.local/bin/diktuj && chmod +x ~/.local/bin/diktuj
+install -m 755 arch/diktuj ~/.local/bin/diktuj
 cp arch/diktuj-receiver.service ~/.config/systemd/user/
 
-diktuj token            # vytvoří token a vypíše adresu (IP:port) pro telefon
+# volitelně novější diktuj-lokal (pak znovu nastav první řádek na Python z venv):
+sudo install -m 755 arch/diktuj-lokal /usr/local/bin/diktuj-lokal
+sudo sed -i "1s|.*|#!$HOME/.local/share/diktuj/venv/bin/python|" /usr/local/bin/diktuj-lokal
+
+diktuj token                       # vytvoří token, vypíše jméno počítače a adresu
+systemctl --user daemon-reload
 systemctl --user enable --now diktuj-receiver
-systemctl --user status diktuj-receiver
+systemctl --user restart diktuj-receiver   # po aktualizaci skriptu
 ```
 
-`whisper-ctranslate2` už máte (z `prepis.sh`). Výchozí model je `small`, na CPU, s nejnižší prioritou
-(`nice`/`ionice`), takže se u toho dá pracovat. Nastavení je v `~/.config/diktuj/config.ini`:
+**Firewall:** povol z domácí sítě TCP i UDP port 8765. UDP slouží k tomu, aby telefon počítač našel.
+V `/etc/nftables.conf`, v pravidlech `input`:
+
+```
+tcp dport 8765 ip saddr 192.168.0.0/16 accept
+udp dport 8765 ip saddr 192.168.0.0/16 accept
+```
+
+Pak `sudo systemctl reload nftables`. Bez pravidla pro UDP aplikace počítač nenajde sama, ale adresa
+jde zadat ručně.
+
+### Nastavení `~/.config/diktuj/config.ini`
 
 ```ini
 [diktuj]
-backend = local            # local | groq | auto  (groq/auto potřebují api_key, viz níže)
-whisper_model = small      # medium je přesnější a pomalejší
-whisper_threads = 4
-confirm = dialog           # dialog = zeptá se okénkem | auto = přepíše hned | notify = jen upozorní
+name = Stolní                 # jméno počítače v telefonu (jinak hostname)
+speakers = 2                  # předvolený počet mluvčích v okénku
+confirm = dialog              # dialog = okénko | auto = přepíše hned bez ptaní | notify = jen upozorní
+diktuj_lokal_args =           # další volby pro diktuj-lokal, např. --names "Petr,Jana"
+memory_max =                  # např. 5G – limit RAM pro přepis
 listen_port = 8765
 ```
 
-Pokud má vaše síť firewall, který blokuje příchozí spojení, povolte port 8765 jen z domácí sítě, např. v
-`/etc/nftables.conf` do pravidel `input`: `tcp dport 8765 ip saddr 192.168.0.0/16 accept`.
+Okénko potřebuje znát displej. Unit má nastavené `DISPLAY=:0` a `XAUTHORITY=~/.Xauthority`. Když okénko
+nejde zobrazit, přijde notifikace a nahrávku přepíšeš příkazem `diktuj inbox`. Výsledky jsou
+v `~/Diktovani/_prepsane/`. Kdyby přepis selhal, log je v `~/.local/share/diktuj/sessions/<nahrávka>/diktuj-lokal.log`.
 
-Okno „Přepsat teď?“ potřebuje, aby služba znala váš displej. Unit má `DISPLAY=:0` a
-`XAUTHORITY=~/.Xauthority`. Pokud používáte jiný displej, upravte hodnoty v
-`~/.config/systemd/user/diktuj-receiver.service`. Kdyby okno nešlo zobrazit, přijde notifikace a
-nahrávku přepíšete příkazem `diktuj inbox`.
+Další příkazy: `diktuj inbox` (nepřepsané a odložené nahrávky), `diktuj status`.
+Nahrávání přímo na počítači klávesovou zkratkou (`diktuj`) funguje jako dřív.
 
-### Nahrávání přímo na Archu
+## 2) Android: sestavení APK přes GitHub
 
-Zkratka přepíná start/stop (sxhkd: `super + d` → `diktuj`; i3: `bindsym $mod+d exec --no-startup-id diktuj`;
-dwm: `{ MODKEY, XK_d, spawn, SHCMD("diktuj") }`). Po zastavení se přepis spustí sám, bez dotazu.
+```bash
+git add -A && git commit -m "Diktuj 2.0: více počítačů, diktuj-lokal, gruvbox" && git push
+```
 
-Další příkazy: `diktuj status`, `diktuj inbox` (projde nepřepsané a u každé se zeptá), `diktuj retry`
-(přepíše vše nepřepsané bez ptaní).
+Na GitHubu: **Actions** → **Build APK** → **Artifacts** → `diktuj-apk`. ZIP rozbal, `app-debug.apk`
+pošli do telefonu (KDE Connect) a nainstaluj přes starou verzi. Podpis je stejný, takže dosavadní adresa
+a token se převedou jako první počítač.
 
-## 2) Android: sestavení APK přes GitHub (nic neinstaluješ)
+## 3) Telefon
 
-1. Na GitHubu vytvoř **soukromý** repozitář, např. `diktuj`.
-2. Z této složky:
-   ```bash
-   git init -b main && git add . && git commit -m "Diktuj"
-   git remote add origin git@github.com:dzanker361/diktuj.git
-   git push -u origin main
-   ```
-3. Na GitHubu: **Actions** → běh **Build APK** (pár minut) → dole **Artifacts** → `diktuj-apk`.
-4. ZIP rozbal, `app-debug.apk` pošli do telefonu přes KDE Connect a nainstaluj
-   (povolit instalaci z neznámých zdrojů).
-5. Kdyby sestavení selhalo, pošli mi log z Actions.
+1. Klepni na **+** → aplikace sama hledá počítače v síti → klepni na nalezený počítač → vlož **token**
+   (z `diktuj token`, schránka KDE Connect) → **Uložit**. Totéž pro druhý počítač.
+2. Klepnutím na štítek počítače nahoře vybereš, kam se posílá. Dlouhým podržením štítek upravíš nebo smažeš.
+   Tečka vpravo nahoře ukazuje, jestli je vybraný počítač dostupný.
+3. Velké tlačítko = nahrávat / zastavit. Nahrávka se pošle sama, jakmile je telefon na Wi-Fi a počítač
+   odpovídá. Když počítač není dostupný, telefon to zkouší znovu každých pár minut.
+4. Jednorázově (Xiaomi): rozbal **Nastavení telefonu** dole v aplikaci → výjimka z úspory baterie +
+   autostart. Kartu aplikace v přehledu aplikací zamkni.
 
-Aktualizace: `git push`, stáhnout nový APK, nainstalovat přes starý. Podpis je pevný, nastavení zůstane.
+Nahrávat jde i dlaždicí v rychlém nastavení (tažení dolů → Upravit → Diktuj).
 
-## 3) Telefon: nastavení
-
-1. V aplikaci **Diktuj** vyplň **Adresu** (z `diktuj token`, např. `192.168.1.50:8765`) a **Token**.
-   Token zkopíruj na Archu a vlož v telefonu, schránka KDE Connect to přenese.
-2. Klepni **Test spojení s Archem** (musí být na stejné Wi-Fi a běžet `diktuj-receiver`).
-3. Klepni **●  Začít nahrávat**, povol mikrofon a notifikace.
-4. Jednorázově na Xiaomi: **1) Výjimka z úspory baterie**, **2) Autostart**; v Nastavení → Aplikace → Diktuj →
-   Úspora baterie = **Bez omezení**; v přehledu posledních aplikací kartu Diktuj zamkni.
-5. Zkouška: nahrávej, zamkni telefon na minutu, odemkni a zastav. Na Archu vyskočí „Přepsat teď?“.
-
-Zastavit jde v aplikaci, v notifikaci nebo dlaždicí v rychlém nastavení (přidat: tažení dolů → Upravit → Diktuj).
-Klepnutí na dlaždici aplikaci krátce otevře, spustí nahrávání a hned se zavře.
-
-**Odesílání:** po zastavení se nahrávka pošle, jakmile je telefon na neměřené Wi-Fi a Arch odpovídá.
-Když je Arch vypnutý nebo jste mimo domov, zkouší to telefon každých pár minut, dokud se to nepovede.
-Tlačítko **Odeslat na Arch teď** to spustí ručně a ukáže důvod případné chyby. Odeslané nahrávky se z telefonu
-mažou po 14 dnech. Pokud označíte Wi-Fi jako „měřenou“, automatické odesílání nepoběží, použijte ruční tlačítko.
-
-**Bezpečnost:** komunikace v domácí síti je nešifrované HTTP chráněné tokenem. Nepoužívejte pro citlivé nahrávky
-v cizích sítích a port 8765 nevystavujte do internetu.
-
-## Volitelně: Groq místo lokálního přepisu
-
-Pro rychlejší a přesnější přepis (Whisper large-v3) zdarma bez karty: https://console.groq.com → API Keys →
-`api_key = gsk_...` do `config.ini` a `backend = auto` (Groq, při chybě nebo limitu lokálně) nebo `groq`.
-Bezplatný tarif: 7 200 s audia za hodinu, 28 800 s za den, soubor max 25 MB, bez záruky dostupnosti.
+**Bezpečnost:** komunikace v domácí síti je nešifrované HTTP chráněné tokenem. Hledání v síti token
+neprozradí: počítač odpovídá jen jménem a portem. Port 8765 nevystavuj do internetu.
