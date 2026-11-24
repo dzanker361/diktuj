@@ -6,6 +6,10 @@ import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.ColorDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -58,10 +62,28 @@ class MainActivity : Activity() {
     private lateinit var listBox: LinearLayout
     private lateinit var listHead: TextView
     private lateinit var setupBox: LinearLayout
+    private lateinit var pcList: LinearLayout
 
     @Volatile private var polling = false
     private var lastPoll = 0L
-    private var reachable: Boolean? = null
+    /** Dostupnost počítačů podle id: true / false / null = zatím neověřeno. */
+    private val reach = HashMap<String, Result0>()
+
+    private data class Result0(val ok: Boolean, val text: String)
+
+    private val reachable: Boolean?
+        get() = Profiles.selected(this)?.let { reach[it.id]?.ok }
+
+    /** Při připojení k (jiné) Wi-Fi hned ověřit počítače a případně opravit jejich adresy. */
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            runOnUiThread { lastPoll = 0L }
+        }
+
+        override fun onLost(network: Network) {
+            runOnUiThread { lastPoll = 0L }
+        }
+    }
 
     private val tick = object : Runnable {
         override fun run() {
@@ -102,12 +124,19 @@ class MainActivity : Activity() {
         renderChips()
         lastPoll = 0L
         handler.post(tick)
+        try {
+            getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), netCallback,
+            )
+        } catch (_: Exception) {
+        }
         // neodeslané nahrávky (např. po pádu nebo mimo domov) se pošlou, jakmile je Wi-Fi
         if (Sessions.unsent(this).isNotEmpty() && Profiles.selected(this) != null) UploadJobService.schedule(this)
     }
 
     override fun onPause() {
         handler.removeCallbacks(tick)
+        try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(netCallback) } catch (_: Exception) { }
         super.onPause()
     }
 
@@ -162,6 +191,15 @@ class MainActivity : Activity() {
         listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(listBox, lp(top = dp(8)))
 
+        // správa počítačů
+        col.addView(section("Počítače"), lp(top = dp(28)))
+        pcList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(pcList, lp(top = dp(8)))
+        val pcActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pcActions.addView(pill("Najít v síti", G.BG1, G.AQUA, { findInNetwork() }), lp(LinearLayout.LayoutParams.WRAP_CONTENT, end = dp(8)))
+        pcActions.addView(pill("+  Přidat", G.BG1, G.FG, { PcDialog(this, null, ::onProfilesChanged).show() }), lp(LinearLayout.LayoutParams.WRAP_CONTENT))
+        col.addView(pcActions, lp(top = dp(10)))
+
         // nastavení (sbalené)
         val setupHead = label("Nastavení telefonu  ›", 13f, G.FG4, G.SANS_MEDIUM).apply {
             setPadding(0, dp(12), 0, dp(12))
@@ -198,23 +236,83 @@ class MainActivity : Activity() {
             val on = pc.id == sel?.id
             val chip = pill(pc.name, if (on) G.ORANGE else G.BG1, if (on) G.BG0 else G.FG, {
                 Profiles.select(this, pc.id)
-                reachable = null
                 renderChips()
                 lastPoll = 0L
             })
             chip.setOnLongClickListener { PcDialog(this, pc, ::onProfilesChanged).show(); true }
             chips.addView(chip, lp(LinearLayout.LayoutParams.WRAP_CONTENT, end = dp(8)))
         }
-        chips.addView(pill(if (sel == null) "+  Přidat počítač" else "+", G.BG1, G.FG4, {
-            PcDialog(this, null, ::onProfilesChanged).show()
-        }), lp(LinearLayout.LayoutParams.WRAP_CONTENT))
+        if (sel == null) {
+            chips.addView(pill("+  Přidat počítač", G.BG1, G.FG4, {
+                PcDialog(this, null, ::onProfilesChanged).show()
+            }), lp(LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
         renderPcState()
+        renderPcList()
     }
 
     private fun onProfilesChanged() {
-        reachable = null
+        reach.clear()
         renderChips()
         lastPoll = 0L
+    }
+
+    /** Karty uložených počítačů: stav spojení, adresa; klepnutí = upravit. */
+    private fun renderPcList() {
+        pcList.removeAllViews()
+        val sel = Profiles.selected(this)?.id
+        val all = Profiles.all(this)
+        if (all.isEmpty()) {
+            pcList.addView(label("Zatím žádný. Klepni na Najít v síti – počítač musí mít spuštěný diktuj-receiver.", 13f, G.GRAY)
+                .apply { setLineSpacing(0f, 1.2f) })
+            return
+        }
+        all.forEachIndexed { i, pc ->
+            val st = reach[pc.id]
+            val item = card().apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(12), dp(12), dp(12))
+                background = ripple(rounded(G.BG1, dpf(18f)), dpf(18f))
+                setOnClickListener { PcDialog(this@MainActivity, pc, ::onProfilesChanged).show() }
+            }
+            val dot = View(this).apply {
+                background = rounded(when (st?.ok) { true -> G.GREEN; false -> G.RED; null -> G.GRAY }, dpf(5f))
+            }
+            item.addView(dot, lp(dp(10), dp(10), end = dp(12)))
+            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            texts.addView(label(pc.name + if (pc.id == sel) "  ·  cíl" else "", 15f, G.FG, G.SANS_MEDIUM))
+            texts.addView(label(listOf(pc.host, st?.text ?: "ověřuji…").joinToString("  ·  "), 12f,
+                if (st?.ok == false) G.RED else G.GRAY), lp(top = dp(4)))
+            item.addView(texts, lp(0, weight = 1f))
+            item.addView(label("Upravit", 13f, G.FG4, G.SANS_MEDIUM))
+            pcList.addView(item, lp(top = if (i == 0) 0 else dp(8)))
+        }
+    }
+
+    /** Projde Wi-Fi síť: opraví adresy uložených počítačů a nabídne přidání nových. */
+    private fun findInNetwork() {
+        if (!Net.onWifi(this)) {
+            toast("Telefon není připojený k Wi-Fi")
+            return
+        }
+        toast("Hledám počítače v síti…")
+        val app = applicationContext
+        Thread {
+            val (updated, fresh) = Discovery.refreshAll(app)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when {
+                    fresh.isNotEmpty() -> {
+                        toast("Nalezen nový počítač – vyber ho a vlož token")
+                        PcDialog(this, null, ::onProfilesChanged).show()
+                    }
+                    updated > 0 -> toast("Adresa aktualizována ($updated) ✓")
+                    else -> toast("Hotovo – žádný nový počítač ani změna adresy")
+                }
+                onProfilesChanged()
+            }
+        }.start()
     }
 
     private fun renderPcState() {
@@ -222,7 +320,7 @@ class MainActivity : Activity() {
         val (color, text) = when {
             pc == null -> G.GRAY to "žádný počítač"
             reachable == true -> G.GREEN to "${pc.name} připojen"
-            reachable == false -> G.RED to "${pc.name} nedostupný"
+            reachable == false -> G.RED to "${pc.name}: ${reach[pc.id]?.text ?: "nedostupný"}"
             else -> G.GRAY to pc.name
         }
         pcDot.background = rounded(color, dpf(5f))
@@ -253,10 +351,19 @@ class MainActivity : Activity() {
         polling = true
         lastPoll = SystemClock.elapsedRealtime()
         val app = applicationContext
+        val knownBad = reach.filterValues { !it.ok }.keys.toSet() // kopie pro vlákno
         Thread {
-            var ok: Boolean? = null
-            Profiles.selected(app)?.let { pc ->
-                ok = Uploader.pingOrFind(app, pc).first == Uploader.Result.DONE
+            val states = HashMap<String, Result0>()
+            for (pc in Profiles.all(app)) {
+                // počítač, který už je hlášený jako nedostupný, se ověřuje rychle (síť se prohledá max. 1× za minutu)
+                val (r, _) = Uploader.pingOrFind(app, pc, quick = pc.id in knownBad)
+                states[pc.id] = when (r) {
+                    Uploader.Result.DONE -> Result0(true, "připojen")
+                    Uploader.Result.AUTH_ERROR -> Result0(false, "špatný token")
+                    Uploader.Result.NO_WIFI -> Result0(false, "telefon není na Wi-Fi")
+                    Uploader.Result.NO_CONFIG -> Result0(false, "chybí adresa nebo token")
+                    else -> Result0(false, "nedostupný (spí / jiná síť?)")
+                }
             }
             Uploader.pollStates(app)
             val rows = Sessions.recent(app).map { toRow(it) }
@@ -264,8 +371,10 @@ class MainActivity : Activity() {
             runOnUiThread {
                 polling = false
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                reachable = ok
+                reach.clear()
+                reach.putAll(states)
                 renderPcState()
+                renderPcList()
                 renderList(rows)
                 sendBtn.visibility = if (unsent > 0 && !RecorderService.recording) View.VISIBLE else View.GONE
                 sendBtn.text = if (unsent == 1) "Odeslat teď" else "Odeslat teď ($unsent)"

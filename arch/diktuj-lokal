@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""diktuj-lokal v9 – lokální přepis audia (faster-whisper) + úprava textu do čitelné češtiny (Ollama).
+"""diktuj-lokal v10 – lokální přepis audia (faster-whisper) + úprava textu do čitelné češtiny (Ollama).
+
+Novinky v10 (rychlejší na 2jádrových strojích, kvalita prakticky stejná):
+  * na procesoru se 2 jádry beam search 3 místo 5 (rozdíl v přesnosti je zanedbatelný, dekódování rychlejší)
+  * pokud je v Ollama stažený gemma3:4b-it-qat, použije se místo gemma3:4b (stejný model, rychlejší na CPU)
+  * shrnutí po větších částech (méně volání modelu)
 
 Novinky v9:
   * skript si sám zjistí procesor: počet vláken = fyzická jádra (i5-7360U: 2, i5-2500: 4), AVX2
@@ -87,6 +92,7 @@ MAX_SPEAKERS = 8
 LABEL_RE = re.compile(r"^Mluvčí (\d+):", re.MULTILINE)
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "gemma3:4b"
+FAST_OLLAMA_MODEL = "gemma3:4b-it-qat"  # kvantizace trénovaná Googlem: kvalita ≈ plný model, na CPU rychlejší
 DEFAULT_WHISPER_MODEL = "czechspeech"
 DEFAULT_COMPUTE_TYPE = "int8"
 DEFAULT_STYLE = "citelny"
@@ -1454,8 +1460,9 @@ def group_lines(lines: list[str], max_chars: int) -> list[str]:
 
 
 def summarize(text: str, host: str, model: str, timeout: int, num_ctx: int, cache_dir: Path | None = None) -> str:
-    """Shrnutí po částech ~3000 znaků, pak postupné slučování bodů (bez ořezávání)."""
-    parts = split_blocks(text, 3000)
+    """Shrnutí po částech ~6000 znaků, pak postupné slučování bodů (bez ořezávání)."""
+    num_ctx = max(num_ctx, 8192)  # větší části = méně volání modelu
+    parts = split_blocks(text, 6000)
     partials: list[str] = []
     for i, part in enumerate(parts, start=1):
         log(f"  shrnutí části {i}/{len(parts)}")
@@ -1471,7 +1478,7 @@ def summarize(text: str, host: str, model: str, timeout: int, num_ctx: int, cach
 
     points = "\n".join(partials)
     for level in range(1, 5):
-        groups = group_lines(points.splitlines(), 3000)
+        groups = group_lines(points.splitlines(), 6000)
         final = len(groups) == 1
         prompt = SUMMARY_SYSTEM_PROMPT + SUMMARY_MERGE_RULE.format(n=12 if final else 20)
         outs = []
@@ -1743,14 +1750,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help=f"Výstupní složka (výchozí: {DEFAULT_OUT_DIR})")
     p.add_argument("--ollama-host", default=DEFAULT_OLLAMA_HOST)
-    p.add_argument("--ollama-model", default=DEFAULT_OLLAMA_MODEL, help="Model v Ollama pro úpravu a shrnutí")
+    p.add_argument("--ollama-model", default=None,
+                   help=f"Model v Ollama pro úpravu a shrnutí (výchozí: {FAST_OLLAMA_MODEL}, je-li stažený, jinak {DEFAULT_OLLAMA_MODEL})")
     p.add_argument("--whisper-model", default=DEFAULT_WHISPER_MODEL,
                    help="small | medium | large-v3-turbo | large-v3 | název složky v ~/.local/share/diktuj/models (např. czechspeech) | cesta k CT2 modelu")
     p.add_argument("--compute-type", choices=["int8", "int16", "float32"], default=DEFAULT_COMPUTE_TYPE,
                    help="Výpočetní typ Whisperu na CPU (na procesorech bez AVX2 bývá float32 rychlejší – ověř příkazem bench)")
     p.add_argument("--threads", type=int, default=None,
                    help="Počet CPU vláken pro Whisper a mluvčí (výchozí: počet fyzických jader, zjistí se sám)")
-    p.add_argument("--beam-size", type=int, default=5, help="Beam search (1–2 rychlejší, 5 kvalitnější)")
+    p.add_argument("--beam-size", type=int, default=None,
+                   help="Beam search (výchozí: 5, na procesoru se 2 jádry 3; 1–2 rychlejší, 5 kvalitnější)")
     p.add_argument("--batch", type=int, default=1,
                    help="Dávkové zpracování Whisperu (např. 4); na CPU může zrychlit, ověř příkazem bench")
     p.add_argument("--para-gap", type=float, default=1.5, help="Pauza (s), po které začne nový odstavec")
@@ -1816,10 +1825,19 @@ def main() -> int:
     NO_CACHE_READ = bool(getattr(args, "no_cache", False))
     if args.threads is None:
         args.threads = default_threads()
+    if getattr(args, "beam_size", None) is None:
+        args.beam_size = 3 if cpu_info()["physical"] <= 2 else 5
+    if getattr(args, "ollama_model", None) is None:
+        args.ollama_model = DEFAULT_OLLAMA_MODEL
+        try:
+            if model_present(FAST_OLLAMA_MODEL, ollama_models(args.ollama_host)):
+                args.ollama_model = FAST_OLLAMA_MODEL
+        except (OSError, ValueError):
+            pass
     if args.command in ("transcribe", "run", "bench"):
         ci = cpu_info()
         log(f"CPU: {ci['model'] or '?'} – {ci['physical']} jádra / {ci['logical']} vláken, "
-            f"AVX2 {'ano' if ci['avx2'] else 'ne'} → Whisper: {args.threads} vlákna, {args.compute_type}")
+            f"AVX2 {'ano' if ci['avx2'] else 'ne'} → Whisper: {args.threads} vlákna, {args.compute_type}, beam {args.beam_size}")
     if NO_CACHE_READ and args.command in ("transcribe", "run", "polish"):
         log("--no-cache: staré výsledky se nepoužijí. Když běh přerušíš, navaž stejným příkazem BEZ --no-cache.")
 

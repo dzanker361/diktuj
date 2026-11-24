@@ -408,6 +408,8 @@ class Receiver(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path == "/hello":  # bez tokenu: jen jméno a otisk, aby telefon počítač našel i bez UDP
+            return self._reply(200, json.dumps(hello_info(self.cfg)), "application/json")
         if url.path not in ("/ping", "/status"):
             return self._reply(404, "nenalezeno")
         if not self._auth():
@@ -498,10 +500,14 @@ def display_name(cfg):
     return cfg.get("name") or socket.gethostname()
 
 
+def hello_info(cfg):
+    return {"diktuj": 1, "name": display_name(cfg), "port": int(cfg["listen_port"]), "id": machine_id()}
+
+
 def discovery_loop(cfg):
     """Odpovídá telefonu, který v síti hledá počítače (UDP broadcast "DIKTUJ?"). Neprozradí token."""
     port = int(cfg["listen_port"])
-    reply = json.dumps({"diktuj": 1, "name": display_name(cfg), "port": port, "id": machine_id()}).encode()
+    reply = json.dumps(hello_info(cfg)).encode()
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

@@ -37,7 +37,7 @@ class PcDialog(private val act: Activity, private val existing: Pc?, private val
         val foundInfo = act.label("", 12f, G.FG4)
 
         fun search() {
-            foundInfo.text = "Hledám počítače v síti…"
+            foundInfo.text = "Hledám počítače v síti (až 5 s)…"
             foundRow.removeAllViews()
             Thread {
                 val found = Discovery.search(act)
@@ -107,8 +107,12 @@ class PcDialog(private val act: Activity, private val existing: Pc?, private val
             val pc = current()
             toast("Zkouším spojení…")
             Thread {
-                val (r, _) = Uploader.pingOrFind(act, pc)
-                act.runOnUiThread { toast(if (r == Uploader.Result.DONE) "${pc.name}: spojení funguje ✓" else Uploader.message(r, pc.name)) }
+                val (r, found) = Uploader.pingOrFind(act, pc, persist = false)
+                act.runOnUiThread {
+                    if (found.machineId.isNotEmpty()) machineId = found.machineId
+                    if (found.host != pc.host) host.setText(found.host) // počítač má novou adresu
+                    toast(if (r == Uploader.Result.DONE) "${pc.name}: spojení funguje ✓" else Uploader.message(r, pc.name))
+                }
             }.start()
         }), lp(LinearLayout.LayoutParams.WRAP_CONTENT, end = act.dp(8)))
         buttons.addView(act.pill("Uložit", G.ORANGE, G.BG0, {
@@ -121,6 +125,7 @@ class PcDialog(private val act: Activity, private val existing: Pc?, private val
             if (existing == null) Profiles.select(act, pc.id)
             onChanged()
             d.dismiss()
+            if (pc.machineId.isEmpty()) Thread { Uploader.pingOrFind(act.applicationContext, pc) }.start() // naučit otisk
             if (Sessions.unsent(act).isNotEmpty()) UploadJobService.schedule(act)
         }), lp(LinearLayout.LayoutParams.WRAP_CONTENT))
         root.addView(buttons, lp(top = act.dp(22)))

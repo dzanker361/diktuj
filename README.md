@@ -82,11 +82,15 @@ a token se převedou jako první počítač.
 
 1. Klepni na **+** → aplikace sama hledá počítače v síti → klepni na nalezený počítač → vlož **token**
    (z `diktuj token`, schránka KDE Connect) → **Uložit**. Totéž pro druhý počítač.
-2. Klepnutím na štítek počítače nahoře vybereš, kam se posílá. Dlouhým podržením štítek upravíš nebo smažeš.
-   Tečka vpravo nahoře ukazuje, jestli je vybraný počítač dostupný.
-3. Velké tlačítko = nahrávat / zastavit. Nahrávka se pošle sama, jakmile je telefon na Wi-Fi a počítač
+2. Klepnutím na štítek počítače nahoře vybereš, kam se posílá. Tečka vpravo nahoře ukazuje, jestli je
+   vybraný počítač dostupný.
+3. Sekce **Počítače**: u každého počítače je stav spojení a adresa. Klepnutím na kartu počítač upravíš
+   nebo smažeš. **Najít v síti** projde Wi-Fi a opraví adresy uložených počítačů, které změnily IP, a nové
+   počítače nabídne k přidání. Totéž aplikace dělá sama, když se připojíš k Wi-Fi nebo když počítač
+   přestane odpovídat. Pozná ho podle otisku, ne podle IP adresy.
+4. Velké tlačítko = nahrávat / zastavit. Nahrávka se pošle sama, jakmile je telefon na Wi-Fi a počítač
    odpovídá. Když počítač není dostupný, telefon to zkouší znovu každých pár minut.
-4. Jednorázově (Xiaomi): rozbal **Nastavení telefonu** dole v aplikaci → výjimka z úspory baterie +
+5. Jednorázově (Xiaomi): rozbal **Nastavení telefonu** dole v aplikaci → výjimka z úspory baterie +
    autostart. Kartu aplikace v přehledu aplikací zamkni.
 
 Nahrávat jde i dlaždicí v rychlém nastavení (tažení dolů → Upravit → Diktuj).
