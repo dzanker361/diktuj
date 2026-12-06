@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# diktuj-znovu – znovu spustí přerušený přepis nahrávky z telefonu (naváže, kde skončil).
+#
+#   diktuj-znovu            nejnovější nedokončená nahrávka
+#   diktuj-znovu dnes       nejnovější nedokončená nahrávka z dneška
+#   diktuj-znovu 2026-11-26_10   nahrávka podle (začátku) názvu
+#   diktuj-znovu seznam     jen vypíše nedokončené nahrávky a jejich stav
+set -uo pipefail
+
+D="${XDG_DATA_HOME:-$HOME/.local/share}/diktuj/sessions"
+DIKTUJ="$(command -v diktuj || echo "$HOME/.local/bin/diktuj")"
+
+state_of() { cat "$1/state" 2>/dev/null || echo "?"; }
+is_running() { pgrep -f -- "diktuj-lokal.* run $1|_job $1" >/dev/null; }
+
+# nedokončené nahrávky (přijaté, bez značky done), od nejnovější
+unfinished() {
+    for s in $(ls -1d "$D"/*/ 2>/dev/null | sort -r); do
+        s="${s%/}"
+        [[ -e "$s/received" && ! -e "$s/done" ]] && echo "$s"
+    done
+}
+
+arg="${1:-}"
+if [[ "$arg" == "seznam" || "$arg" == "-l" ]]; then
+    found=0
+    while read -r s; do
+        [[ -z "$s" ]] && continue
+        found=1
+        st="$(state_of "$s")"
+        is_running "$s" && st="$st (právě běží)"
+        printf '%s  %s\n' "$(basename "$s")" "$st"
+    done < <(unfinished)
+    (( found )) || echo "Žádná nedokončená nahrávka."
+    exit 0
+fi
+
+prefix=""
+[[ "$arg" == "dnes" ]] && prefix="$(date +%F)"
+[[ -n "$arg" && "$arg" != "dnes" ]] && prefix="$arg"
+
+S=""
+while read -r s; do
+    [[ -z "$s" ]] && continue
+    [[ -n "$prefix" && "$(basename "$s")" != "$prefix"* ]] && continue
+    S="$s"
+    break
+done < <(unfinished)
+
+if [[ -z "$S" ]]; then
+    echo "Nenašel jsem nedokončenou nahrávku${prefix:+ odpovídající „$prefix“}."
+    echo "Přehled: diktuj-znovu seznam"
+    exit 1
+fi
+
+name="$(basename "$S")"
+st="$(state_of "$S")"
+if is_running "$S"; then
+    echo "Přepis nahrávky $name právě běží – průběh (Ctrl+C ukončí jen sledování):"
+    exec tail -n 20 -f "$S/diktuj-lokal.log"
+fi
+
+echo "Nahrávka: $name (stav: $st)"
+echo postponed > "$S/state"     # visící „running/queued/failed“ → znovu nabídnout
+"$DIKTUJ" _ask "$S"
+
+st="$(state_of "$S")"
+if [[ "$st" == "queued" || "$st" == "running" ]]; then
+    echo "Průběh přepisu (Ctrl+C ukončí jen sledování, přepis poběží dál):"
+    touch "$S/diktuj-lokal.log"
+    exec tail -n 5 -f "$S/diktuj-lokal.log"
+fi
+echo "Přepis nespuštěn (stav: $st)."

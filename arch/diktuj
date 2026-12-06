@@ -81,6 +81,7 @@ DEFAULTS = {
     "diktuj_lokal_cmd": "diktuj-lokal",
     "diktuj_lokal_args": "",        # např. --names "Petr,Jana" --no-summary
     "speakers": "2",                # předvolený počet mluvčích v okénku (a při confirm = auto)
+    "language": "cs",               # předvolený jazyk: cs | ru | mix (čeština i ruština)
     "memory_max": "",               # např. 5G – limit RAM pro přepis (systemd-run), prázdné = bez limitu
     "name": "",                     # jméno počítače v telefonu, prázdné = hostname
 }
@@ -457,7 +458,40 @@ class Receiver(BaseHTTPRequestHandler):
         os.replace(part, sess / name)
         self._reply(200)
 
+    pair_lock = threading.Lock()
+
+    def _pair(self):
+        """Párování bez tokenu: telefon pošle jméno a kód, uživatel ho na počítači potvrdí okénkem."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(min(length, 4096)).decode("utf-8"))
+            phone = str(data.get("name", "telefon"))[:40].strip() or "telefon"
+            code = str(data.get("code", ""))
+        except (ValueError, TypeError):
+            return self._reply(400, "neplatná data")
+        if not re.fullmatch(r"\d{4,6}", code):
+            return self._reply(400, "neplatný kód")
+        if not Receiver.pair_lock.acquire(blocking=False):
+            return self._reply(429, "už probíhá jiné párování")
+        try:
+            env = dict(os.environ)
+            env.setdefault("DISPLAY", ":0")
+            try:
+                rc = subprocess.run([sys.executable, os.path.abspath(__file__), "_pair", phone, code],
+                                    env=env, stdin=subprocess.DEVNULL, timeout=130).returncode
+            except subprocess.TimeoutExpired:
+                rc = 1
+        finally:
+            Receiver.pair_lock.release()
+        if rc != 0:
+            return self._reply(403, "odmítnuto")
+        info = hello_info(self.cfg)
+        info["token"] = self.cfg["token"]
+        self._reply(200, json.dumps(info), "application/json")
+
     def do_POST(self):
+        if self.path == "/pair":
+            return self._pair()
         if not self._auth():
             return
         if self.path != "/done":
@@ -501,7 +535,7 @@ def display_name(cfg):
 
 
 def hello_info(cfg):
-    return {"diktuj": 1, "name": display_name(cfg), "port": int(cfg["listen_port"]), "id": machine_id()}
+    return {"diktuj": 1, "name": display_name(cfg), "port": int(cfg["listen_port"]), "id": machine_id(), "pair": 1}
 
 
 def discovery_loop(cfg):
@@ -615,13 +649,13 @@ def _pill(parent, text, w, h, bg, fg, command, bold=False):
     return cv
 
 
-def ask_dialog(title, info, default_speakers):
+def ask_dialog(title, info, default_speakers, default_lang="cs"):
     """Gruvbox okénko: počet mluvčích (1–5, klávesy 1–5) a Přepsat (Enter) / Později (Esc).
-    Vrací počet mluvčích, nebo None (později)."""
+    Vrací (počet mluvčích, jazyk cs/ru/mix), nebo None (později)."""
     import tkinter as tk
     g = GRUV
     result = {"n": None}
-    chosen = {"n": max(1, min(5, default_speakers))}
+    chosen = {"n": max(1, min(5, default_speakers)), "lang": default_lang if default_lang in ("cs", "ru", "mix") else "cs"}
     root = tk.Tk()
     root.title("diktuj")
     root.configure(bg=g["bg"])
@@ -644,9 +678,24 @@ def ask_dialog(title, info, default_speakers):
         chips[n].pack(side="left", padx=2)
     pick(chosen["n"])
     tk.Label(root, text="1 = bez označení mluvčích", bg=g["bg"], fg=g["fg4"], font=("sans", 9)).pack(anchor="w", padx=24, pady=(4, 0))
+    tk.Label(root, text="Jazyk nahrávky", bg=g["bg"], fg=g["fg"], font=("sans", 11)).pack(anchor="w", padx=24, pady=(16, 6))
+    lrow = tk.Frame(root, bg=g["bg"])
+    lrow.pack(anchor="w", padx=22)
+    lang_chips = {}
+
+    def pick_lang(code):
+        chosen["lang"] = code
+        for k, c in lang_chips.items():
+            c.recolor(g["aqua"] if k == code else g["bg1"], g["bg"] if k == code else g["fg"])
+
+    for code, text, w in (("cs", "Čeština", 96), ("ru", "Ruština", 96), ("mix", "CZ + RU", 96)):
+        lang_chips[code] = _pill(lrow, text, w, 36, g["bg1"], g["fg"], lambda code=code: pick_lang(code), bold=True)
+        lang_chips[code].pack(side="left", padx=2)
+    pick_lang(chosen["lang"])
+    tk.Label(root, text="klávesy: 1–5 mluvčí · C / R / M jazyk", bg=g["bg"], fg=g["fg4"], font=("sans", 9)).pack(anchor="w", padx=24, pady=(4, 0))
 
     def yes():
-        result["n"] = chosen["n"]
+        result["n"] = (chosen["n"], chosen["lang"])
         root.destroy()
 
     btns = tk.Frame(root, bg=g["bg"])
@@ -658,6 +707,9 @@ def ask_dialog(title, info, default_speakers):
     root.bind("<Escape>", lambda e: root.destroy())
     for n in range(1, 6):
         root.bind(str(n), lambda e, n=n: pick(n))
+    for key, code in (("c", "cs"), ("r", "ru"), ("m", "mix")):
+        root.bind(key, lambda e, code=code: pick_lang(code))
+        root.bind(key.upper(), lambda e, code=code: pick_lang(code))
     root.update_idletasks()
     w, h = root.winfo_reqwidth(), root.winfo_reqheight()
     root.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
@@ -666,10 +718,52 @@ def ask_dialog(title, info, default_speakers):
     return result["n"]
 
 
-def queue_job(cfg, sess, speakers):
+def cmd_pair(cfg, phone, code):
+    """Okénko párování (spouští ho přijímač): 0 = povoleno, 1 = odmítnuto / vypršelo."""
+    import tkinter as tk
+    g = GRUV
+    result = {"ok": False}
+    try:
+        root = tk.Tk()
+    except Exception as e:  # noqa: BLE001 – bez grafiky nejde potvrdit
+        notify(cfg, "Párování telefonu", f"okno nejde zobrazit ({e})")
+        return 1
+    root.title("diktuj")
+    root.configure(bg=g["bg"])
+    root.attributes("-topmost", True)
+    root.resizable(False, False)
+    tk.Label(root, text="Spárovat telefon?", bg=g["bg"], fg=g["fg"], font=("sans", 14, "bold")).pack(anchor="w", padx=24, pady=(20, 4))
+    tk.Label(root, text=f"Telefon „{phone}“ se chce připojit.\nZkontroluj, že telefon ukazuje stejný kód:",
+             bg=g["bg"], fg=g["fg4"], font=("sans", 10), justify="left").pack(anchor="w", padx=24)
+    tk.Label(root, text=" ".join(code), bg=g["bg"], fg=g["orange"], font=("monospace", 32, "bold")).pack(pady=(14, 6))
+
+    def yes():
+        result["ok"] = True
+        root.destroy()
+
+    btns = tk.Frame(root, bg=g["bg"])
+    btns.pack(fill="x", padx=22, pady=(12, 20))
+    _pill(btns, "Povolit  ⏎", 150, 40, g["green"], g["bg"], yes, bold=True).pack(side="left", padx=2)
+    _pill(btns, "Odmítnout", 120, 40, g["bg1"], g["fg"], root.destroy).pack(side="left", padx=8)
+    root.bind("<Return>", lambda e: yes())
+    root.bind("<KP_Enter>", lambda e: yes())
+    root.bind("<Escape>", lambda e: root.destroy())
+    root.after(120_000, root.destroy)
+    root.update_idletasks()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
+    root.focus_force()
+    root.mainloop()
+    if result["ok"]:
+        notify(cfg, "Telefon spárován", phone)
+        return 0
+    return 1
+
+
+def queue_job(cfg, sess, speakers, lang="cs"):
     """Spustí přepis jako samostatnou user jednotku (přežije restart přijímače, volitelný limit RAM)."""
     set_state(sess, "queued")
-    job = [sys.executable, os.path.abspath(__file__), "_job", str(sess), str(speakers)]
+    job = [sys.executable, os.path.abspath(__file__), "_job", str(sess), str(speakers), lang]
     if shutil.which("systemd-run"):
         unit = f"diktuj-prepis-{Path(sess).name}-{int(time.time())}"
         cmd = ["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}",
@@ -683,7 +777,7 @@ def queue_job(cfg, sess, speakers):
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def cmd_job(cfg, sess, speakers):
+def cmd_job(cfg, sess, speakers, lang="cs"):
     """Přepis jedné nahrávky přes diktuj-lokal; fronta = zámek, takže nikdy neběží dva přepisy najednou."""
     sess = Path(sess)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -697,7 +791,8 @@ def cmd_job(cfg, sess, speakers):
             return 0
         set_state(sess, "running")
         exe = shutil.which(cfg["diktuj_lokal_cmd"]) or cfg["diktuj_lokal_cmd"]
-        cmd = [exe, "--speakers", str(speakers), *shlex.split(cfg.get("diktuj_lokal_args", "")), "run", str(sess)]
+        cmd = [exe, "--speakers", str(speakers), "--language", lang,
+               *shlex.split(cfg.get("diktuj_lokal_args", "")), "run", str(sess)]
         log_path = sess / "diktuj-lokal.log"
         try:
             with open(log_path, "ab") as log:
@@ -735,8 +830,9 @@ def cmd_ask(cfg, sess):
         default_n = int(cfg["speakers"])
     except ValueError:
         default_n = 2
+    default_lang = cfg.get("language", "cs")
     if mode == "auto":
-        n = default_n
+        choice = (default_n, default_lang)
     elif mode == "notify":
         set_state(sess, "postponed")
         notify(cfg, "Nová nahrávka z telefonu", f"{session_summary(sess)} — spusť: diktuj inbox")
@@ -744,21 +840,21 @@ def cmd_ask(cfg, sess):
     else:
         set_state(sess, "waiting")
         try:
-            if use_lokal:
-                n = ask_dialog("Nová nahrávka z telefonu", f"{sess.name}  ·  {session_summary(sess)}", default_n)
-            else:
-                n = 1 if ask_dialog("Nová nahrávka z telefonu", f"{sess.name}  ·  {session_summary(sess)}", 1) else None
+            choice = ask_dialog("Nová nahrávka z telefonu", f"{sess.name}  ·  {session_summary(sess)}",
+                                default_n, default_lang)
         except Exception as e:  # bez grafiky nebo bez tkinter
             set_state(sess, "postponed")
             notify(cfg, "Nová nahrávka z telefonu", f"okno nejde zobrazit ({e}); spusť: diktuj inbox")
             return 0
-    if n is None:
+    if choice is None:
         set_state(sess, "postponed")
         notify(cfg, "Přepis odložen", "spustíš ho příkazem: diktuj inbox")
         return 0
+    n, lang = choice
     if use_lokal:
-        notify(cfg, "Přepis spuštěn", f"{sess.name}, mluvčích: {n} – dál už vše poběží samo")
-        queue_job(cfg, sess, n)
+        lang_txt = {"cs": "čeština", "ru": "ruština", "mix": "čeština + ruština"}.get(lang, lang)
+        notify(cfg, "Přepis spuštěn", f"{sess.name}, mluvčích: {n}, {lang_txt} – dál už vše poběží samo")
+        queue_job(cfg, sess, n, lang)
         return 0
     notify(cfg, "Přepisuji…", sess.name)
     return transcribe_session(cfg, sess)
@@ -796,8 +892,10 @@ def main(argv):
         return cmd_inbox(cfg)
     if cmd == "_ask" and len(argv) > 2:
         return cmd_ask(cfg, argv[2])
+    if cmd == "_pair" and len(argv) > 3:
+        return cmd_pair(cfg, argv[2], argv[3])
     if cmd == "_job" and len(argv) > 3:
-        return cmd_job(cfg, argv[2], argv[3])
+        return cmd_job(cfg, argv[2], argv[3], argv[4] if len(argv) > 4 else "cs")
     if cmd == "_transcribe" and len(argv) > 2:
         return transcribe_session(cfg, argv[2])
     print(__doc__)

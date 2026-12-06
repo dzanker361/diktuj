@@ -1,11 +1,11 @@
-name: Build APK
+name: Build
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
 jobs:
-  build:
+  android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,3 +22,90 @@ jobs:
         with:
           name: diktuj-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Přibalený Python 3.12 s knihovnami
+        run: |
+          $ErrorActionPreference = "Stop"
+          uv python install 3.12
+          $dir = Get-ChildItem (uv python dir) -Directory | Where-Object Name -like "cpython-3.12*" | Select-Object -First 1
+          if (-not $dir) { throw "Python 3.12 od uv nenalezen" }
+          $dest = "windows/installer/build/python"
+          New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+          Copy-Item $dir.FullName $dest -Recurse
+          Remove-Item "$dest/Lib/EXTERNALLY-MANAGED" -ErrorAction SilentlyContinue
+          & "$dest/python.exe" -m ensurepip --upgrade
+          & "$dest/python.exe" -m pip install --no-warn-script-location --upgrade pip
+          & "$dest/python.exe" -m pip install --no-warn-script-location faster-whisper sherpa-onnx numpy pystray pillow psutil
+          if ($LASTEXITCODE -ne 0) { throw "pip install selhal" }
+          & "$dest/python.exe" -c "import faster_whisper, ctranslate2, sherpa_onnx, numpy, tkinter, pystray, PIL, psutil; print('knihovny OK')"
+          if ($LASTEXITCODE -ne 0) { throw "kontrola knihoven selhala" }
+          if (-not (Test-Path "$dest/pythonw.exe")) { throw "chybí pythonw.exe" }
+          Get-ChildItem $dest -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+
+      - name: Kontrola aplikace (syntaxe, diktuj_lokal --help)
+        run: |
+          $py = "windows/installer/build/python/python.exe"
+          & $py -m py_compile windows/diktuj_win.py windows/diktuj_lokal.py
+          if ($LASTEXITCODE -ne 0) { throw "chyba syntaxe" }
+          & $py windows/diktuj_lokal.py --help > $null
+          if ($LASTEXITCODE -ne 0) { throw "diktuj_lokal nejde spustit" }
+
+      - name: ffmpeg
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath ff
+          New-Item -ItemType Directory -Force windows/installer/build/ffmpeg | Out-Null
+          $bin = Get-ChildItem ff -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $bin.FullName, (Join-Path $bin.DirectoryName "ffprobe.exe") windows/installer/build/ffmpeg/
+          if (-not (Test-Path windows/installer/build/ffmpeg/ffprobe.exe)) { throw "chybí ffprobe.exe" }
+
+      - name: Inno Setup → DiktujSetup.exe
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVer=2.2.$env:GITHUB_RUN_NUMBER" windows/installer/diktuj.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC selhal" }
+          Get-Item windows/installer/dist/DiktujSetup.exe | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diktuj-windows
+          path: windows/installer/dist/DiktujSetup.exe
+
+  release:
+    needs: [android, windows]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+      - name: Vydání „latest“ (Diktuj.apk + DiktujSetup.exe)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mv out/diktuj-apk/app-debug.apk Diktuj.apk
+          mv out/diktuj-windows/DiktujSetup.exe DiktujSetup.exe
+          cat > notes.md <<'EOF'
+          **Telefon (Android):** stáhni `Diktuj.apk` v telefonu a klepni na něj → Instalovat.
+          **Počítač (Windows 10/11):** stáhni `DiktujSetup.exe`, spusť ho (při varování „Další informace“ → „Přesto spustit“) a projdi průvodce.
+
+          **Телефон (Android):** скачайте `Diktuj.apk` на телефоне и нажмите на него → Установить.
+          **Компьютер (Windows 10/11):** скачайте `DiktujSetup.exe`, запустите (при предупреждении «Подробнее» → «Выполнить в любом случае») и пройдите мастер.
+          EOF
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest Diktuj.apk DiktujSetup.exe --target "$GITHUB_SHA" \
+            --title "Diktuj – nejnovější verze" --notes-file notes.md --latest

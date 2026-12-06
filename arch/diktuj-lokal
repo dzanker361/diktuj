@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""diktuj-lokal v10 – lokální přepis audia (faster-whisper) + úprava textu do čitelné češtiny (Ollama).
+"""diktuj-lokal v12 – lokální přepis audia (faster-whisper) + úprava textu do čitelné češtiny (Ollama).
+
+Jazyk nahrávky: --language cs (výchozí) | ru (ruský text i shrnutí) | mix (čeština i ruština v jedné
+nahrávce: jazyk se určuje u každého úseku, text zůstane v původním jazyce, shrnutí česky) | auto.
+
+Běží na Arch Linuxu i na Windows 11 (data v %LOCALAPPDATA%/diktuj, slovník v %APPDATA%/diktuj).
+Když chybí lokální model czechspeech, použije se automaticky large-v3-turbo (stáhne se sám).
 
 Novinky v10 (rychlejší na 2jádrových strojích, kvalita prakticky stejná):
   * na procesoru se 2 jádry beam search 3 místo 5 (rozdíl v přesnosti je zanedbatelný, dekódování rychlejší)
@@ -62,10 +68,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HOME = Path.home()
-SESSIONS_DIR = HOME / ".local" / "share" / "diktuj" / "sessions"
+IS_WIN = os.name == "nt"
+if IS_WIN:
+    DATA_HOME = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData" / "Local") / "diktuj"
+    CONFIG_HOME = Path(os.environ.get("APPDATA") or HOME / "AppData" / "Roaming") / "diktuj"
+else:
+    DATA_HOME = HOME / ".local" / "share" / "diktuj"
+    CONFIG_HOME = HOME / ".config" / "diktuj"
+SESSIONS_DIR = DATA_HOME / "sessions"
 DEFAULT_OUT_DIR = HOME / "Diktovani" / "_prepsane"
-GLOSSARY_FILE = HOME / ".config" / "diktuj" / "slovnik.txt"
-MODELS_DIR = HOME / ".local" / "share" / "diktuj" / "models"
+GLOSSARY_FILE = CONFIG_HOME / "slovnik.txt"
+MODELS_DIR = DATA_HOME / "models"
 DIAR_DIR = MODELS_DIR / "diarization"
 _SHERPA = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 DIAR_SEG_URL = _SHERPA + "speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"
@@ -97,6 +110,15 @@ DEFAULT_WHISPER_MODEL = "czechspeech"
 DEFAULT_COMPUTE_TYPE = "int8"
 DEFAULT_STYLE = "citelny"
 DEFAULT_PROMPT = "Rozhovor v češtině."
+LANGUAGES = ("cs", "ru", "mix", "auto")
+LANG_NAMES = {"cs": "čeština", "ru": "ruština", "mix": "čeština + ruština", "auto": "automaticky"}
+LANG_PROMPTS = {
+    "cs": DEFAULT_PROMPT,
+    "ru": "Разговор на русском языке.",
+    "mix": "Rozhovor v češtině a ruštině. Разговор на чешском и русском языках.",
+    "auto": "",
+}
+LANG = "cs"  # nastaví main() podle --language
 
 SESSION_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})$")
 DATE_IN_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -104,12 +126,16 @@ AUDIO_EXTS = {".ogg", ".m4a", ".wav", ".mp3", ".flac", ".aac", ".opus", ".3gp", 
 SEG_EXTS = (".ogg", ".m4a", ".wav", ".opus", ".mp3", ".flac", ".aac", ".3gp", ".amr", ".webm")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+")
 PREAMBLE_RE = re.compile(
-    r"^\s*(zde je|tady je|here is|upravený|opravený|upravená|výsledek|jasně|samozřejmě|rozumím)", re.IGNORECASE
+    r"^\s*(zde je|tady je|here is|upravený|opravený|upravená|výsledek|jasně|samozřejmě|rozumím"
+    r"|вот исправленный|вот отредактированный|исправленный текст|отредактированный текст|конечно)", re.IGNORECASE
 )
 # typické halucinace Whisperu v češtině (z titulků na internetu); segment s nimi se zahodí
 HALLUCINATION_RE = re.compile(
     r"titulky\s+(?:vytvořil|vytvořila|připravil|připravila|zpracoval|zpracovala)|johny\s*x|amara\.org"
-    r"|subtitles\s+by|^\s*(?:děkuji|díky)\s+za\s+(?:sledování|zhlédnutí)[.!]?\s*$",
+    r"|subtitles\s+by|^\s*(?:děkuji|díky)\s+za\s+(?:sledování|zhlédnutí)[.!]?\s*$"
+    # ruské halucinace z titulků
+    r"|субтитр|dimatorzok|редактор\s+субтитров|корректор\s+а\.|^\s*продолжение\s+следует"
+    r"|^\s*спасибо\s+за\s+(?:просмотр|внимание)[.!]?\s*$",
     re.IGNORECASE,
 )
 
@@ -136,6 +162,36 @@ STYLES = {
     "citelny": (READABLE_SYSTEM_PROMPT, 0.50, (0.50, 1.15)),
 }
 
+EDIT_SYSTEM_PROMPT_RU = """Ты — точный корректор русских текстов и расшифровок устной речи.
+Правила:
+1. Исправляй только опечатки, пунктуацию, заглавные буквы и явно неверно распознанные слова. Не меняй слова и смысл, ничего не добавляй, не удаляй и не переводи.
+2. Сохраняй все числа, имена, названия и разбиение на абзацы (пустая строка между абзацами).
+3. Строки, начинающиеся с "Mluvčí N:", оставь как есть — метки говорящих не удаляй, не добавляй и не изменяй.
+4. Не добавляй вступительных и заключительных комментариев — верни только исправленный текст фрагмента."""
+
+READABLE_SYSTEM_PROMPT_RU = """Ты — редактор расшифровок устной речи. Преобразуй фрагмент расшифровки в читаемый литературный русский текст.
+Правила:
+1. Исправь пунктуацию, заглавные буквы, опечатки и явно неверно распознанные слова (по смыслу предложения).
+2. Удали слова-паразиты и повторы (ну, вот, как бы, типа, это самое, короче, значит, э-э), лишние повторы частей предложений и оговорки.
+3. Собери оборванные и незаконченные предложения в осмысленные, но не добавляй информации, имён, чисел или фактов, которых нет во фрагменте. Ничего не переводи.
+4. Если часть текста неразборчива и её нельзя надёжно восстановить из контекста, оставь её без изменений и пометь [?].
+5. Сохрани смысл, лицо говорящего (я/мы/ты) и разбиение на абзацы (пустая строка между абзацами).
+6. Строки, начинающиеся с "Mluvčí N:", оставь в начале строки — метки не удаляй, не добавляй, не объединяй и не изменяй.
+7. Не добавляй вступительных и заключительных комментариев — верни только отредактированный текст фрагмента."""
+
+MIX_EDIT_RULE = ("\nDůležité: text obsahuje češtinu i ruštinu. Každou větu ponech v jazyce, ve kterém byla řečena "
+                 "(ruštinu v azbuce) – nic nepřekládej a nepřepisuj do latinky. U ruských částí odstraň i ruská "
+                 "výplňová slova (ну, вот, как бы, типа).")
+
+SUMMARY_SYSTEM_PROMPT_RU = """Выпиши главные мысли из следующего русского текста (расшифровки разговора или диктовки).
+Правила:
+1. Используй только факты и мысли из текста, ничего не выдумывай.
+2. Пиши краткие деловые пункты на русском языке; каждый начинается с "- " и стоит на отдельной строке.
+3. Если в тексте есть конкретные договорённости, задачи, сроки или числа, приведи их точно.
+4. Не добавляй вступительных и заключительных комментариев."""
+SUMMARY_MERGE_RULE_RU = "\n5. Это частичные пункты из нескольких частей одного текста: объедини повторяющиеся пункты и оставь не более {n} самых важных."
+MIX_SUMMARY_RULE = "\nDůležité: text obsahuje češtinu i ruštinu – shrnutí napiš česky."
+
 SUMMARY_SYSTEM_PROMPT = """Vypiš nejdůležitější myšlenky z následujícího českého textu (přepisu rozhovoru nebo diktátu).
 Pravidla:
 1. Použij pouze fakta a myšlenky obsažené v textu, nic si nevymýšlej.
@@ -143,6 +199,26 @@ Pravidla:
 3. Pokud v textu zazní konkrétní dohody, úkoly, termíny nebo čísla, uveď je přesně.
 4. Nepřidávej žádný úvodní ani závěrečný komentář."""
 SUMMARY_MERGE_RULE = "\n5. Jde o dílčí body z několika částí jednoho textu: sluč opakující se body a nech nejvýše {n} nejdůležitějších."
+
+
+# --------------------------------------------------------------------------- jazyk
+
+
+def edit_prompt_for(style: str) -> str:
+    """Systémový prompt pro úpravu textu podle stylu a jazyka nahrávky."""
+    if LANG == "ru":
+        return EDIT_SYSTEM_PROMPT_RU if style == "doslovny" else READABLE_SYSTEM_PROMPT_RU
+    base = STYLES[style][0]
+    return base + MIX_EDIT_RULE if LANG in ("mix", "auto") else base
+
+
+def summary_prompts() -> tuple[str, str]:
+    """(prompt shrnutí, pravidlo pro slučování s {n})."""
+    if LANG == "ru":
+        return SUMMARY_SYSTEM_PROMPT_RU, SUMMARY_MERGE_RULE_RU
+    if LANG in ("mix", "auto"):
+        return SUMMARY_SYSTEM_PROMPT + MIX_SUMMARY_RULE, SUMMARY_MERGE_RULE
+    return SUMMARY_SYSTEM_PROMPT, SUMMARY_MERGE_RULE
 
 
 # --------------------------------------------------------------------------- pomocné
@@ -196,9 +272,17 @@ def send_notification(title: str, body: str) -> None:
 
 def lower_priority() -> None:
     """Nižší priorita CPU i disku, aby přepis nebrzdil práci."""
+    if IS_WIN:
+        try:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+        except (OSError, AttributeError):
+            pass
+        return
     try:
         os.nice(19)
-    except OSError:
+    except (OSError, AttributeError):
         pass
     if shutil.which("ionice"):
         subprocess.run(
@@ -261,15 +345,16 @@ def recording_date_str(target: Path) -> str:
 
 
 def load_initial_prompt() -> str:
-    """Slovník/kontext pro Whisper z ~/.config/diktuj/slovnik.txt (max ~600 znaků)."""
+    """Slovník/kontext pro Whisper z ~/.config/diktuj/slovnik.txt (max ~600 znaků) + věta o jazyce."""
+    lang_prompt = LANG_PROMPTS.get(LANG, DEFAULT_PROMPT)
     try:
         if GLOSSARY_FILE.exists():
             txt = " ".join(GLOSSARY_FILE.read_text(encoding="utf-8").split())
             if txt:
-                return txt[:600]
+                return txt[:600] if LANG == "cs" else f"{lang_prompt} {txt}".strip()[:600]
     except OSError:
         pass
-    return DEFAULT_PROMPT
+    return lang_prompt
 
 
 # --------------------------------------------------------------------------- Whisper
@@ -281,6 +366,11 @@ MODEL_RAM_GIB = {"small": 1.5, "medium": 2.5, "large-v3-turbo": 2.5, "large-v3":
 
 def available_ram_gib() -> float | None:
     try:
+        import psutil  # Windows (a kdekoli, kde je nainstalovaný)
+        return psutil.virtual_memory().available / 1024 ** 3
+    except ImportError:
+        pass
+    try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) / 1024 / 1024
@@ -289,8 +379,34 @@ def available_ram_gib() -> float | None:
     return None
 
 
+def cpu_info_windows() -> dict:
+    logical = os.cpu_count() or 1
+    physical = 0
+    try:
+        import psutil
+        physical = psutil.cpu_count(logical=False) or 0
+    except ImportError:
+        pass
+    avx2 = False
+    model = ""
+    try:
+        import ctypes
+        avx2 = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))  # PF_AVX2_INSTRUCTIONS_AVAILABLE
+    except (OSError, AttributeError):
+        pass
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+            model = str(winreg.QueryValueEx(k, "ProcessorNameString")[0]).strip()
+    except OSError:
+        pass
+    return {"model": model, "physical": physical or max(1, logical // 2), "logical": logical, "avx2": avx2}
+
+
 def cpu_info() -> dict:
-    """Fyzická jádra, logická vlákna a AVX2 z /proc/cpuinfo."""
+    """Fyzická jádra, logická vlákna a AVX2 z /proc/cpuinfo (na Windows přes psutil a WinAPI)."""
+    if IS_WIN:
+        return cpu_info_windows()
     logical = os.cpu_count() or 1
     cores: set[tuple[str, str]] = set()
     avx2 = False
@@ -468,6 +584,8 @@ def checkpoint_meta(
     }
     if batch > 1:
         meta["batch"] = batch
+    if LANG != "cs":
+        meta["lang"] = LANG
     return meta
 
 
@@ -507,6 +625,9 @@ def whisper_call(model, audio, batch: int, kwargs: dict):
         kwargs.setdefault("vad_filter", True)  # dávkový režim dělí audio podle VAD
     params = inspect.signature(fn).parameters
     if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        if "multilingual" in kwargs and "multilingual" not in params:
+            log("    Pozor: tato verze faster-whisper neumí určovat jazyk po úsecích (smíšená nahrávka). "
+                "Aktualizuj: pip install -U faster-whisper")
         kwargs = {k: v for k, v in kwargs.items() if k in params}
     return fn(audio, **kwargs)
 
@@ -548,11 +669,13 @@ def transcribe_file(
         new_iter = iter(())
         if offset < total_dur - 1.0:
             kwargs = dict(
-                language="cs",
+                language={"cs": "cs", "ru": "ru"}.get(LANG),  # mix/auto: Whisper jazyk pozná sám
                 beam_size=beam_size,
                 condition_on_previous_text=False,
-                initial_prompt=prompt,
+                initial_prompt=prompt or None,
             )
+            if LANG == "mix":
+                kwargs["multilingual"] = True  # jazyk se určuje u každého úseku (faster-whisper ≥ 1.1)
             if vad:
                 kwargs["vad_filter"] = True
                 kwargs["vad_parameters"] = {"threshold": vad_threshold, "min_silence_duration_ms": 500}
@@ -1369,12 +1492,14 @@ def tail_context(text: str, n: int) -> str:
 
 
 def build_edit_prompt(block: str, context: str) -> str:
-    task = "Uprav tento blok textu a vrať jen jeho upravenou podobu:"
+    if LANG == "ru":
+        task = "Отредактируй этот фрагмент текста и верни только его отредактированный вариант:"
+        ctx_head = "Предыдущий текст (только для понимания контекста — не редактируй и не выводи его):"
+    else:
+        task = "Uprav tento blok textu a vrať jen jeho upravenou podobu:"
+        ctx_head = "Předchozí text (jen pro pochopení souvislostí – neupravuj ho a nevypisuj):"
     if context:
-        return (
-            "Předchozí text (jen pro pochopení souvislostí – neupravuj ho a nevypisuj):\n"
-            f"«…{context}»\n\n{task}\n\n{block}"
-        )
+        return f"{ctx_head}\n«…{context}»\n\n{task}\n\n{block}"
     return f"{task}\n\n{block}"
 
 
@@ -1385,7 +1510,8 @@ def polish_text(
     context_chars: int = 300, max_blocks: int | None = None,
 ) -> tuple[str, int, int]:
     """Upraví text po blocích. Vrací (text, počet zamítnutých bloků, počet bloků)."""
-    edit_prompt, _, length_range = STYLES[style]
+    _, _, length_range = STYLES[style]
+    edit_prompt = edit_prompt_for(style)
     blocks = split_blocks(raw_text, max_chars)
     if max_blocks:
         blocks = blocks[:max_blocks]
@@ -1462,14 +1588,15 @@ def group_lines(lines: list[str], max_chars: int) -> list[str]:
 def summarize(text: str, host: str, model: str, timeout: int, num_ctx: int, cache_dir: Path | None = None) -> str:
     """Shrnutí po částech ~6000 znaků, pak postupné slučování bodů (bez ořezávání)."""
     num_ctx = max(num_ctx, 8192)  # větší části = méně volání modelu
+    sum_prompt, merge_rule = summary_prompts()
     parts = split_blocks(text, 6000)
     partials: list[str] = []
     for i, part in enumerate(parts, start=1):
         log(f"  shrnutí části {i}/{len(parts)}")
-        key = cache_key("sum-v7", model, SUMMARY_SYSTEM_PROMPT, part)
+        key = cache_key("sum-v7", model, sum_prompt, part)
         got = read_cache(cache_dir, key)
         if got is None:
-            got = bullets_only(stream_ollama(host, model, SUMMARY_SYSTEM_PROMPT, f"Text:\n\n{part}",
+            got = bullets_only(stream_ollama(host, model, sum_prompt, f"Text:\n\n{part}",
                                              timeout, num_ctx, 500, echo=False))
             write_cache(cache_dir, key, got)
         partials.append(got)
@@ -1480,7 +1607,7 @@ def summarize(text: str, host: str, model: str, timeout: int, num_ctx: int, cach
     for level in range(1, 5):
         groups = group_lines(points.splitlines(), 6000)
         final = len(groups) == 1
-        prompt = SUMMARY_SYSTEM_PROMPT + SUMMARY_MERGE_RULE.format(n=12 if final else 20)
+        prompt = sum_prompt + merge_rule.format(n=12 if final else 20)
         outs = []
         for j, g in enumerate(groups, start=1):
             log(f"  slučuji body {j}/{len(groups)} (úroveň {level})")
@@ -1646,6 +1773,8 @@ def do_polish(raw_text: str, args) -> tuple[str, str]:
 
 def doc_info(args, body: str, polished: bool, whisper: bool = True) -> list[str]:
     info = []
+    if LANG != "cs":
+        info.append(f"jazyk: {LANG_NAMES.get(LANG, LANG)}")
     n = len(set(LABEL_RE.findall(body)))
     if n:
         info.append(f"mluvčích: {n}")
@@ -1771,6 +1900,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-ctx", type=int, default=4096, help="Kontextové okno Ollama")
     p.add_argument("--min-similarity", type=float, default=None,
                    help="Minimální podobnost upraveného bloku s originálem (výchozí 0.80 u doslovny, 0.50 u citelny)")
+    p.add_argument("--language", choices=LANGUAGES, default="cs",
+                   help="Jazyk nahrávky: cs (výchozí), ru = ruština, mix = čeština i ruština v jedné nahrávce, auto")
     p.add_argument("--style", choices=list(STYLES), default=DEFAULT_STYLE,
                    help="citelny (výchozí) = čitelný text bez vycpávek a se složenými větami; doslovny = jen interpunkce a zjevné chyby")
     p.add_argument("--speakers", type=int, default=None,
@@ -1819,10 +1950,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     start_ts = time.monotonic()
-    global NO_CACHE_READ
+    global NO_CACHE_READ, LANG
+    for stream in (sys.stdout, sys.stderr):  # Windows: výpis do souboru jinak padá na „…“, „→“ apod.
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = build_parser().parse_args()
     lower_priority()
     NO_CACHE_READ = bool(getattr(args, "no_cache", False))
+    LANG = getattr(args, "language", "cs") or "cs"
+    if LANG != "cs":
+        log(f"Jazyk nahrávky: {LANG_NAMES[LANG]}")
     if args.threads is None:
         args.threads = default_threads()
     if getattr(args, "beam_size", None) is None:
@@ -1859,6 +1998,12 @@ def main() -> int:
 
         # všechny kontroly hned na začátku, ne až po hodinách přepisu
         if args.command in ("transcribe", "run"):
+            if args.whisper_model == DEFAULT_WHISPER_MODEL and not (MODELS_DIR / DEFAULT_WHISPER_MODEL).is_dir():
+                log(f"Model {DEFAULT_WHISPER_MODEL} není v {MODELS_DIR}, používám large-v3-turbo (stáhne se sám).")
+                args.whisper_model = "large-v3-turbo"
+            if LANG != "cs" and "czechspeech" in args.whisper_model.lower():
+                log(f"Jazyk {LANG_NAMES[LANG]}: český model {args.whisper_model} se nehodí, používám large-v3-turbo.")
+                args.whisper_model = "large-v3-turbo"
             check_whisper_model(args.whisper_model)
             args.speakers = resolve_speakers(args)
             if args.speakers >= 2:

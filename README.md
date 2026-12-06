@@ -17,6 +17,11 @@ telefon ──(Wi-Fi)──▶ diktuj receive ──▶ okénko „Kolik lidí m
   proběhne samo: přepis, rozlišení mluvčích, úprava textu a shrnutí. Přepisy se řadí do fronty, takže
   nikdy neběží dva najednou.
 
+**Hotové soubory ke stažení:** po každém `git push` GitHub sestaví `Diktuj.apk` (telefon) a `DiktujSetup.exe`
+(Windows – instalátor s průvodcem, česky i rusky) a zveřejní je v sekci **Releases → latest**.
+Návod pro začátečníky (CZ/RU): `windows/README_WINDOWS.md`. Pokud je repozitář soukromý, stažení vyžaduje
+přihlášení na GitHub – soubory pak kolegům pošli přímo.
+
 ## 1) Počítač (udělej na každém počítači, kam chceš posílat)
 
 Předpoklad: `diktuj-lokal` je nainstalovaný a funguje (viz hlavička `arch/diktuj-lokal`).
@@ -55,6 +60,7 @@ jde zadat ručně.
 [diktuj]
 name = Stolní                 # jméno počítače v telefonu (jinak hostname)
 speakers = 2                  # předvolený počet mluvčích v okénku
+language = cs                 # předvolený jazyk: cs | ru | mix (čeština i ruština)
 confirm = dialog              # dialog = okénko | auto = přepíše hned bez ptaní | notify = jen upozorní
 diktuj_lokal_args =           # další volby pro diktuj-lokal, např. --names "Petr,Jana"
 memory_max =                  # např. 5G – limit RAM pro přepis
@@ -80,8 +86,9 @@ a token se převedou jako první počítač.
 
 ## 3) Telefon
 
-1. Klepni na **+** → aplikace sama hledá počítače v síti → klepni na nalezený počítač → vlož **token**
-   (z `diktuj token`, schránka KDE Connect) → **Uložit**. Totéž pro druhý počítač.
+1. Klepni na **+** → aplikace sama hledá počítače v síti → klepni na nalezený počítač → na počítači
+   vyskočí okénko se stejným kódem → **Povolit**. Token se přenese sám (ručně ho jde zadat přes
+   „Zadat token ručně“). Totéž pro druhý počítač.
 2. Klepnutím na štítek počítače nahoře vybereš, kam se posílá. Tečka vpravo nahoře ukazuje, jestli je
    vybraný počítač dostupný.
 3. Sekce **Počítače**: u každého počítače je stav spojení a adresa. Klepnutím na kartu počítač upravíš

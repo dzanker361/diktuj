@@ -111,6 +111,48 @@ object Uploader {
         }
     }
 
+    data class Paired(val token: String, val name: String, val machineId: String)
+    enum class PairError { DENIED, BUSY, UNSUPPORTED, NO_WIFI, UNREACHABLE, ERROR }
+
+    /**
+     * Párování bez tokenu: pošle počítači jméno telefonu a kód, počítač ukáže okénko se stejným kódem.
+     * Čeká až 2 minuty, než uživatel na počítači klikne Povolit / Odmítnout.
+     */
+    fun pair(ctx: Context, host: String, code: String): Pair<Paired?, PairError?> {
+        if (!Net.onWifi(ctx)) return null to PairError.NO_WIFI
+        val raw = host.trim().removePrefix("http://").trimEnd('/')
+        val base = "http://" + if (raw.contains(":")) raw else "$raw:$DEFAULT_PORT"
+        val phone = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            .filter { it.isNotBlank() }.distinct().joinToString(" ").take(40).ifEmpty { "telefon" }
+        val body = JSONObject().put("name", phone).put("code", code).toString().toByteArray(Charsets.UTF_8)
+        val conn = try { Net.open(ctx, "$base/pair", CONNECT_MS, 130_000) } catch (e: IOException) { return null to PairError.UNREACHABLE }
+        return try {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(body.size)
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(body) }
+            when (conn.responseCode) {
+                200 -> {
+                    val o = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                    val token = o.optString("token")
+                    if (token.isEmpty()) null to PairError.ERROR
+                    else Paired(token, o.optString("name"), o.optString("id")) to null
+                }
+                403 -> null to PairError.DENIED
+                429 -> null to PairError.BUSY
+                401, 404 -> null to PairError.UNSUPPORTED // starší program na počítači
+                else -> null to PairError.ERROR
+            }
+        } catch (e: IOException) {
+            null to PairError.UNREACHABLE
+        } catch (e: Exception) {
+            null to PairError.ERROR
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun uploadAll(ctx: Context, cancelled: () -> Boolean): Result {
         val sessions = Sessions.unsent(ctx)
         if (sessions.isEmpty()) return Result.NOTHING
