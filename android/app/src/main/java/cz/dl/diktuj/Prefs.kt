@@ -126,11 +126,62 @@ object Sessions {
             .sortedBy { it.name }
 
     /** Posledních n relací pro seznam v aplikaci (nejnovější nahoře). */
-    fun recent(ctx: Context, n: Int = 12): List<File> =
+    /** Nezpracované nahrávky pro úvodní obrazovku (nejnovější nahoře). */
+    fun pending(ctx: Context): List<File> =
         (root(ctx).listFiles() ?: emptyArray())
-            .filter { it.isDirectory && it.name != activeName && hasAudio(it) }
+            .filter { it.isDirectory && it.name != activeName && !isArchived(it) && (hasAudio(it) || hasLabel(it)) }
             .sortedByDescending { it.name }
-            .take(n)
+
+    /** Archiv: zpracované a ručně archivované nahrávky (nejnovější nahoře). */
+    fun archived(ctx: Context): List<File> =
+        (root(ctx).listFiles() ?: emptyArray())
+            .filter { it.isDirectory && it.name != activeName && isArchived(it) }
+            .sortedByDescending { it.name }
+
+    // --- archiv: automaticky po dokončení přepisu (stav „done“ z počítače), ručně tlačítkem, jde vrátit zpět
+    fun isArchived(dir: File): Boolean =
+        File(dir, "archived").exists() || (remoteState(dir) == "done" && !File(dir, "keep").exists())
+
+    fun archive(dir: File) {
+        File(dir, "archived").createNewFile()
+        File(dir, "keep").delete()
+    }
+
+    fun unarchive(dir: File) {
+        File(dir, "archived").delete()
+        File(dir, "keep").createNewFile()
+    }
+
+    // --- vlastní označení nahrávky (název, komentář): jen v tomto telefonu, nikdy se neodesílá
+    data class Label(val title: String, val note: String)
+
+    private const val LABEL_FILE = "label.json"
+
+    fun label(dir: File): Label = try {
+        val o = JSONObject(File(dir, LABEL_FILE).readText())
+        Label(o.optString("title"), o.optString("note"))
+    } catch (_: Exception) {
+        Label("", "")
+    }
+
+    fun hasLabel(dir: File): Boolean = label(dir).let { it.title.isNotBlank() || it.note.isNotBlank() }
+
+    fun setLabel(dir: File, title: String, note: String) {
+        val f = File(dir, LABEL_FILE)
+        if (title.isBlank() && note.isBlank()) {
+            f.delete()
+            return
+        }
+        val tmp = File(dir, "$LABEL_FILE.tmp")
+        tmp.writeText(JSONObject().put("title", title.trim()).put("note", note.trim()).toString())
+        tmp.renameTo(f)
+    }
+
+    fun hasAudioNow(dir: File) = hasAudio(dir)
+
+    fun delete(dir: File) {
+        dir.deleteRecursively()
+    }
 
     /** Na který počítač relace patří. Připne se při prvním odeslaném segmentu; do té doby jde na vybraný. */
     fun target(ctx: Context, dir: File): Pc? {
@@ -186,14 +237,24 @@ object Sessions {
         return total
     }
 
-    /** Odeslané relace se z telefonu mažou po 14 dnech, prázdné po jednom dni. */
+    /**
+     * Zvuk odeslaných nahrávek se z telefonu maže po 14 dnech (na počítači zůstává); záznam s názvem,
+     * komentářem a délkou zůstane v archivu. Prázdné (nepovedené) nahrávky se mažou po jednom dni.
+     */
     fun cleanup(ctx: Context) {
         val now = System.currentTimeMillis()
         (root(ctx).listFiles() ?: emptyArray()).filter { it.isDirectory && it.name != activeName }.forEach { d ->
             val up = File(d, "uploaded")
-            val dead = if (up.exists()) up.lastModified() < now - 14L * 24 * 3600 * 1000
-            else !hasAudio(d) && d.lastModified() < now - 24L * 3600 * 1000
-            if (dead) d.deleteRecursively()
+            if (up.exists()) {
+                if (up.lastModified() < now - 14L * 24 * 3600 * 1000 && hasAudio(d)) {
+                    durationMs(d) // délku si uložit, než zvuk zmizí
+                    segments(d).forEach { it.delete() }
+                    d.listFiles { f -> f.name.endsWith(".sent") }?.forEach { it.delete() }
+                    if (!isArchived(d)) archive(d)
+                }
+            } else if (!hasAudio(d) && !hasLabel(d) && d.lastModified() < now - 24L * 3600 * 1000) {
+                d.deleteRecursively()
+            }
         }
     }
 }

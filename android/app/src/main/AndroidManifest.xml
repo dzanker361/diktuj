@@ -27,6 +27,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ArchiveActivity"
+            android:exported="false"
+            android:parentActivityName=".MainActivity" />
+
         <!-- Sdílet → Diktuj: nahrávka z jiné aplikace se pošle na počítač -->
         <activity
             android:name=".ShareActivity"

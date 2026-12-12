@@ -29,7 +29,8 @@ if [[ "$arg" == "seznam" || "$arg" == "-l" ]]; then
         found=1
         st="$(state_of "$s")"
         is_running "$s" && st="$st (právě běží)"
-        printf '%s  %s\n' "$(basename "$s")" "$st"
+        title="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("title", ""))' "$s/label.json" 2>/dev/null)"
+        printf '%s  %s%s\n' "$(basename "$s")" "$st" "${title:+  – $title}"
     done < <(unfinished)
     (( found )) || echo "Žádná nedokončená nahrávka."
     exit 0

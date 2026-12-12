@@ -81,6 +81,7 @@ GRUV = {"bg": "#282828", "bg1": "#3c3836", "bg2": "#504945", "fg": "#ebdbb2", "f
         "gray": "#928374", "orange": "#fe8019", "green": "#b8bb26", "red": "#fb4934", "aqua": "#8ec07c",
         "yellow": "#fabd2f"}
 FONT = "Segoe UI" if IS_WIN else "sans"
+FONT_UI = FONT
 MONO = "Consolas" if IS_WIN else "monospace"
 
 # ------------------------------------------------------------------ texty (čeština / ruština)
@@ -94,6 +95,23 @@ TEXTS = {
         "tray_settings": "Nastavení a párování…",
         "tray_setup": "Příprava (modely, firewall)…",
         "tray_open": "Otevřít přepisy",
+        "tray_recs": "Nahrávky (název, komentář)…",
+        "rec_title": "Nahrávky",
+        "rec_hint": "Název a komentář jsou jen v této aplikaci na tomto počítači – do přepisu ani nikam jinam se nedostanou.",
+        "rec_empty": "Žádné nezpracované nahrávky",
+        "rec_name": "Název",
+        "rec_note": "Komentář",
+        "rec_out": "Přepis",
+        "rec_open": "Otevřít přepis",
+        "rec_folder": "Složka",
+        "tab_pending": "Nezpracované", "tab_archive": "Archiv",
+        "rec_search": "Hledat v názvu, komentáři a datu",
+        "rec_nothing": "Nic nenalezeno",
+        "rec_empty_arch": "Archiv je zatím prázdný – nahrávky se sem přesunou samy po přepisu",
+        "rec_archive": "Archivovat", "rec_unarchive": "Vrátit z archivu",
+        "rec_moved_arch": "Přesunuto do archivu ✓", "rec_moved_back": "Vráceno mezi nezpracované ✓",
+        "st_done": "hotovo", "st_running": "přepisuje se", "st_queued": "ve frontě",
+        "st_waiting": "čeká na potvrzení", "st_postponed": "odloženo", "st_failed": "chyba",
         "tray_pending": "Nepřepsané nahrávky…",
         "tray_quit": "Ukončit",
         "new_rec": "Nová nahrávka z telefonu",
@@ -175,6 +193,23 @@ TEXTS = {
         "tray_settings": "Настройки и сопряжение…",
         "tray_setup": "Подготовка (модели, брандмауэр)…",
         "tray_open": "Открыть расшифровки",
+        "tray_recs": "Записи (название, комментарий)…",
+        "rec_title": "Записи",
+        "rec_hint": "Название и комментарий хранятся только в этом приложении на этом компьютере – в расшифровку и никуда больше они не попадают.",
+        "rec_empty": "Нет необработанных записей",
+        "rec_name": "Название",
+        "rec_note": "Комментарий",
+        "rec_out": "Расшифровка",
+        "rec_open": "Открыть расшифровку",
+        "rec_folder": "Папка",
+        "tab_pending": "Необработанные", "tab_archive": "Архив",
+        "rec_search": "Поиск по названию, комментарию и дате",
+        "rec_nothing": "Ничего не найдено",
+        "rec_empty_arch": "Архив пока пуст – записи попадут сюда сами после расшифровки",
+        "rec_archive": "В архив", "rec_unarchive": "Вернуть из архива",
+        "rec_moved_arch": "Перемещено в архив ✓", "rec_moved_back": "Возвращено в необработанные ✓",
+        "st_done": "готово", "st_running": "расшифровывается", "st_queued": "в очереди",
+        "st_waiting": "ждёт подтверждения", "st_postponed": "отложено", "st_failed": "ошибка",
         "tray_pending": "Нерасшифрованные записи…",
         "tray_quit": "Выход",
         "new_rec": "Новая запись с телефона",
@@ -912,6 +947,7 @@ class App:
             pystray.Menu.SEPARATOR,
             item(lambda _: t("tray_settings"), lambda: self.ui_call(self.show_settings, wait=False), default=True),
             item(lambda _: t("tray_setup"), lambda: self.ui_call(self.show_setup, wait=False)),
+            item(lambda _: t("tray_recs"), lambda: self.ui_call(self.show_recordings, wait=False)),
             item(lambda _: t("tray_open"), lambda: open_path(OUT_DIR)),
             item(lambda _: t("tray_pending"), lambda: self.offer_pending()),
             pystray.Menu.SEPARATOR,
@@ -959,6 +995,11 @@ class App:
             self.settings_win.destroy()
         self.settings_win = None
         self.show_settings()
+
+    def show_recordings(self):
+        if getattr(self, "rec_win", None) is not None and self.rec_win.winfo_exists():
+            self.rec_win.destroy()  # otevřít znovu = načíst aktuální stav
+        self.rec_win = recordings_window(self.root, t)
 
     def show_setup(self):
         if self.setup_win is not None and self.setup_win.winfo_exists():
@@ -1405,6 +1446,8 @@ def settings_window(app):
     _pill(btns, t("open_out"), max(170, 9 * len(t("open_out")) + 34), 38, g["bg1"], g["fg"],
           lambda: open_path(OUT_DIR)).pack(side="left", padx=8)
     _pill(btns, t("log"), 80, 38, g["bg1"], g["fg4"], lambda: open_path(LOG_PATH) if LOG_PATH.exists() else None).pack(side="left")
+    _pill(btns, t("rec_title"), max(110, 9 * len(t("rec_title")) + 34), 38, g["bg1"], g["fg"],
+          app.show_recordings).pack(side="left", padx=8)
     status.pack(anchor="w", **pad)
     tk.Label(win, text=t("set_close_hint"), bg=g["bg"], fg=g["gray"], font=(FONT, 9)).pack(anchor="w", pady=(4, 18), **pad)
     win.protocol("WM_DELETE_WINDOW", win.withdraw)
@@ -1532,6 +1575,242 @@ def setup_window(app):
         show_buttons("start")
     win.protocol("WM_DELETE_WINDOW", lambda: (win.withdraw() if state["running"] else finish()))
     _center(win, top_third=False)
+    win.lift()
+    win.focus_force()
+    return win
+
+
+# ------------------------------------------------------------------ vlastní označení nahrávek (jen tento počítač)
+
+LABEL_FILE = "label.json"
+
+
+def read_label(sess):
+    try:
+        o = json.loads((Path(sess) / LABEL_FILE).read_text(encoding="utf-8"))
+        return str(o.get("title", "")), str(o.get("note", ""))
+    except (OSError, ValueError, AttributeError):
+        return "", ""
+
+
+def write_label(sess, title, note):
+    """Název a komentář jen pro tuto aplikaci na tomto počítači – do přepisu ani nikam jinam nejdou."""
+    f = Path(sess) / LABEL_FILE
+    title, note = title.strip(), note.strip()
+    if not title and not note:
+        f.unlink(missing_ok=True)
+        return
+    tmp = f.with_name(LABEL_FILE + ".tmp")
+    tmp.write_text(json.dumps({"title": title, "note": note}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+# archiv: automaticky po dokončení přepisu, ručně tlačítkem; jde vrátit zpět. Zvuk na počítači zůstává navždy.
+def is_archived(sess):
+    sess = Path(sess)
+    return (sess / "archived").exists() or (is_done(sess) and not (sess / "keep").exists())
+
+
+def set_archived(sess, on):
+    sess = Path(sess)
+    if on:
+        (sess / "archived").touch()
+        (sess / "keep").unlink(missing_ok=True)
+    else:
+        (sess / "archived").unlink(missing_ok=True)
+        (sess / "keep").touch()
+
+
+def _nice_date(name):
+    try:
+        d = dt.datetime.strptime(name, "%Y-%m-%d_%H-%M-%S")
+        return f"{d.day}. {d.month}. {d.year}  {d:%H:%M}"
+    except ValueError:
+        return name
+
+
+def recordings_window(root, tr, on_close=None):
+    """Nahrávky: záložky Nezpracované / Archiv, hledání; vpravo název, komentář, stav, přepis, archivace."""
+    import tkinter as tk
+    g = GRUV
+    font = FONT_UI
+    win = tk.Toplevel(root) if root is not None else tk.Tk()
+    win.title(tr("rec_title"))
+    win.configure(bg=g["bg"])
+    win.minsize(760, 500)
+
+    state_txt = {"done": tr("st_done"), "running": tr("st_running"), "queued": tr("st_queued"),
+                 "waiting": tr("st_waiting"), "postponed": tr("st_postponed"), "failed": tr("st_failed")}
+    view = {"tab": "pending", "q": "", "items": []}
+    cur = {"s": None}
+
+    def all_sessions():
+        if not SESSIONS_DIR.exists():
+            return []
+        return sorted((s for s in SESSIONS_DIR.iterdir() if s.is_dir() and (s / "received").exists()),
+                      key=lambda s: s.name, reverse=True)
+
+    def row_text(s):
+        title, _ = read_label(s)
+        st = state_txt.get(get_state(s), "")
+        return f"  {title or _nice_date(s.name)}" + (f"   ·  {st}" if st and view["tab"] == "pending" else "")
+
+    top = tk.Frame(win, bg=g["bg"])
+    top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=24, pady=(18, 2))
+    tk.Label(top, text=tr("rec_title"), bg=g["bg"], fg=g["fg"], font=(font, 16, "bold")).pack(side="left")
+    tabs = tk.Frame(top, bg=g["bg"])
+    tabs.pack(side="left", padx=(18, 0))
+    tk.Label(win, text=tr("rec_hint"), bg=g["bg"], fg=g["gray"], font=(font, 9), wraplength=700, justify="left").grid(
+        row=1, column=0, columnspan=2, sticky="w", padx=24, pady=(0, 10))
+
+    left = tk.Frame(win, bg=g["bg"])
+    left.grid(row=2, column=0, sticky="nsew", padx=(24, 12), pady=(0, 20))
+    q_var = tk.StringVar()
+    q_entry = tk.Entry(left, textvariable=q_var, bg=g["bg1"], fg=g["fg"], insertbackground=g["orange"], relief="flat",
+                       font=(font, 10), highlightthickness=1, highlightbackground=g["bg2"], highlightcolor=g["orange"])
+    q_entry.pack(fill="x", ipady=4)
+    tk.Label(left, text=tr("rec_search"), bg=g["bg"], fg=g["gray"], font=(font, 8)).pack(anchor="w", pady=(2, 6))
+    lb = tk.Listbox(left, bg=g["bg1"], fg=g["fg"], selectbackground=g["orange"], selectforeground=g["bg"],
+                    highlightthickness=0, bd=0, activestyle="none", font=(font, 11), width=34, exportselection=False)
+    lb.pack(fill="both", expand=True)
+
+    panel = tk.Frame(win, bg=g["bg"])
+    panel.grid(row=2, column=1, sticky="nsew", padx=(0, 24), pady=(0, 20))
+    win.grid_columnconfigure(1, weight=1)
+    win.grid_rowconfigure(2, weight=1)
+
+    info = tk.Label(panel, text="", bg=g["bg"], fg=g["fg4"], font=(font, 10), justify="left")
+    info.pack(anchor="w")
+    tk.Label(panel, text=tr("rec_name").upper(), bg=g["bg"], fg=g["fg4"], font=(font, 8, "bold")).pack(anchor="w", pady=(14, 4))
+    title_var = tk.StringVar()
+    tk.Entry(panel, textvariable=title_var, width=44, bg=g["bg1"], fg=g["fg"], insertbackground=g["orange"],
+             relief="flat", font=(font, 11), highlightthickness=1, highlightbackground=g["bg2"],
+             highlightcolor=g["orange"]).pack(fill="x", ipady=6)
+    tk.Label(panel, text=tr("rec_note").upper(), bg=g["bg"], fg=g["fg4"], font=(font, 8, "bold")).pack(anchor="w", pady=(12, 4))
+    note_t = tk.Text(panel, height=7, width=44, bg=g["bg1"], fg=g["fg"], insertbackground=g["orange"], relief="flat",
+                     font=(font, 11), wrap="word", highlightthickness=1, highlightbackground=g["bg2"],
+                     highlightcolor=g["orange"], padx=8, pady=6)
+    note_t.pack(fill="both", expand=True)
+    btns = tk.Frame(panel, bg=g["bg"])
+    btns.pack(fill="x", pady=(12, 0))
+    status = tk.Label(panel, text="", bg=g["bg"], fg=g["green"], font=(font, 9))
+    status.pack(anchor="w", pady=(6, 0))
+
+    def out_path(s):
+        try:
+            p = Path((s / "done").read_text(encoding="utf-8").strip())
+            return p if p.suffix and p.exists() else None
+        except OSError:
+            return None
+
+    def clear_panel():
+        cur["s"] = None
+        info.configure(text="")
+        title_var.set("")
+        note_t.delete("1.0", "end")
+        for w in btns.winfo_children():
+            w.destroy()
+
+    def refresh(select=None):
+        q = view["q"]
+        items = [s for s in all_sessions() if is_archived(s) == (view["tab"] == "archive")]
+        if q:
+            def hit(s):
+                title, note = read_label(s)
+                return q in f"{title}\n{note}\n{_nice_date(s.name)}".lower()
+            items = [s for s in items if hit(s)]
+        view["items"] = items
+        lb.delete(0, "end")
+        for s in items:
+            lb.insert("end", row_text(s))
+        if not items:
+            lb.insert("end", "  " + (tr("rec_nothing") if q else tr("rec_empty") if view["tab"] == "pending" else tr("rec_empty_arch")))
+            clear_panel()
+            return
+        i = items.index(select) if select in items else 0
+        lb.selection_clear(0, "end")
+        lb.selection_set(i)
+        show(i)
+
+    def show(i):
+        if i < 0 or i >= len(view["items"]):
+            return
+        s = view["items"][i]
+        cur["s"] = s
+        title, note = read_label(s)
+        title_var.set(title)
+        note_t.delete("1.0", "end")
+        note_t.insert("1.0", note)
+        st = state_txt.get(get_state(s), get_state(s))
+        out = out_path(s)
+        info.configure(text=f"{_nice_date(s.name)}\n{session_summary(s)}  ·  {st}"
+                            + (f"\n{tr('rec_out')}: {out.name}" if out else ""))
+        for w in btns.winfo_children():
+            w.destroy()
+        _pill(btns, tr("save"), 110, 36, g["orange"], g["bg"], save, bold=True).pack(side="left")
+        if out:
+            _pill(btns, tr("rec_open"), 150, 36, g["bg1"], g["fg"], lambda: open_path(out)).pack(side="left", padx=(8, 0))
+        arch = is_archived(s)
+        label = tr("rec_unarchive") if arch else tr("rec_archive")
+        _pill(btns, label, max(120, 8 * len(label) + 30), 36, g["bg1"], g["fg4"],
+              lambda: toggle_archive(s, not arch)).pack(side="left", padx=(8, 0))
+        _pill(btns, tr("rec_folder"), 90, 36, g["bg1"], g["fg4"], lambda: open_path(s)).pack(side="left", padx=(8, 0))
+
+    def save():
+        s = cur["s"]
+        if s is None:
+            return
+        try:
+            write_label(s, title_var.get(), note_t.get("1.0", "end"))
+        except OSError as e:
+            status.configure(text=str(e), fg=g["red"])
+            return
+        refresh(select=s)
+        status.configure(text=tr("saved"), fg=g["green"])
+        win.after(1800, lambda: status.configure(text=""))
+
+    def toggle_archive(s, on):
+        try:
+            write_label(s, title_var.get(), note_t.get("1.0", "end"))
+            set_archived(s, on)
+        except OSError as e:
+            status.configure(text=str(e), fg=g["red"])
+            return
+        refresh()
+        status.configure(text=tr("rec_moved_arch") if on else tr("rec_moved_back"), fg=g["green"])
+        win.after(2200, lambda: status.configure(text=""))
+
+    tab_pills = {}
+
+    def set_tab(tab):
+        view["tab"] = tab
+        for k, c in tab_pills.items():
+            c.recolor(g["orange"] if k == tab else g["bg1"], g["bg"] if k == tab else g["fg"])
+        refresh()
+
+    for key, text in (("pending", tr("tab_pending")), ("archive", tr("tab_archive"))):
+        tab_pills[key] = _pill(tabs, text, max(110, 8 * len(text) + 30), 32, g["bg1"], g["fg"],
+                               lambda key=key: set_tab(key), bold=True)
+        tab_pills[key].pack(side="left", padx=2)
+
+    def on_query(*_):
+        view["q"] = q_var.get().strip().lower()
+        refresh(select=cur["s"])
+
+    q_var.trace_add("write", on_query)
+    lb.bind("<<ListboxSelect>>", lambda e: lb.curselection() and show(lb.curselection()[0]))
+    win.bind("<Control-s>", lambda e: save())
+    set_tab("pending")
+
+    def close():
+        win.destroy()
+        if on_close:
+            on_close()
+
+    win.protocol("WM_DELETE_WINDOW", close)
+    win.update_idletasks()
+    win.geometry(f"+{max(0, (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2)}+"
+                 f"{max(0, (win.winfo_screenheight() - win.winfo_reqheight()) // 3)}")
     win.lift()
     win.focus_force()
     return win

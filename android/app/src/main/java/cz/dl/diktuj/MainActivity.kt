@@ -35,20 +35,6 @@ class MainActivity : Activity() {
         private const val POLL_MS = 4_000L
     }
 
-    /** Stav nahrávky, jak ho vidí uživatel. */
-    private enum class St(val text: String, val color: Int) {
-        UNSENT("čeká na odeslání", G.YELLOW),
-        SENT("odesláno", G.BLUE),
-        WAITING("potvrď na počítači", G.ORANGE),
-        POSTPONED("odloženo", G.FG4),
-        QUEUED("ve frontě", G.BLUE),
-        RUNNING("přepisuje se", G.AQUA),
-        DONE("hotovo", G.GREEN),
-        FAILED("chyba", G.RED),
-    }
-
-    private data class Row(val title: String, val sub: String, val st: St, val dir: File)
-
     private val handler = Handler(Looper.getMainLooper())
     private var closeAfterStart = false
 
@@ -61,6 +47,7 @@ class MainActivity : Activity() {
     private lateinit var sendBtn: TextView
     private lateinit var listBox: LinearLayout
     private lateinit var listHead: TextView
+    private lateinit var archiveBtn: TextView
     private lateinit var setupBox: LinearLayout
     private lateinit var pcList: LinearLayout
 
@@ -186,10 +173,16 @@ class MainActivity : Activity() {
         col.addView(sendBtn, lp(LinearLayout.LayoutParams.WRAP_CONTENT, top = dp(16)).apply { gravity = Gravity.CENTER_HORIZONTAL })
 
         // nahrávky
-        listHead = section("Nahrávky")
+        listHead = section("K zpracování")
         col.addView(listHead, lp(top = dp(28)))
         listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(listBox, lp(top = dp(8)))
+        archiveBtn = label("Archiv  ›", 14f, G.FG, G.SANS_MEDIUM).apply {
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = ripple(rounded(G.BG1, dpf(18f)), dpf(18f))
+            setOnClickListener { startActivity(Intent(this@MainActivity, ArchiveActivity::class.java)) }
+        }
+        col.addView(archiveBtn, lp(top = dp(16)))
 
         // správa počítačů
         col.addView(section("Počítače"), lp(top = dp(28)))
@@ -366,7 +359,8 @@ class MainActivity : Activity() {
                 }
             }
             Uploader.pollStates(app)
-            val rows = Sessions.recent(app).map { toRow(it) }
+            val rows = Sessions.pending(app).map { Rows.toRow(app, it) }
+            val archiveCount = Sessions.archived(app).size
             val unsent = Sessions.unsent(app).size
             runOnUiThread {
                 polling = false
@@ -375,66 +369,22 @@ class MainActivity : Activity() {
                 reach.putAll(states)
                 renderPcState()
                 renderPcList()
-                renderList(rows)
+                renderList(rows, archiveCount)
                 sendBtn.visibility = if (unsent > 0 && !RecorderService.recording) View.VISIBLE else View.GONE
                 sendBtn.text = if (unsent == 1) "Odeslat teď" else "Odeslat teď ($unsent)"
             }
         }.start()
     }
 
-    private fun toRow(dir: File): Row {
-        val n = dir.name // yyyy-MM-dd_HH-mm-ss
-        val title = try {
-            "${n.substring(8, 10).toInt()}. ${n.substring(5, 7).toInt()}.  ${n.substring(11, 13)}:${n.substring(14, 16)}"
-        } catch (_: Exception) {
-            n
-        }
-        val ms = Sessions.durationMs(dir)
-        val dur = when {
-            ms <= 0 -> ""
-            ms < 60_000 -> "${ms / 1000} s"
-            else -> "${(ms + 30_000) / 60_000} min"
-        }
-        val shared = File(dir, "shared").takeIf { it.exists() }?.readText()?.let { "sdíleno" }
-        val pcName = (File(dir, "uploaded").takeIf { it.exists() }?.readText()?.trim() ?: Sessions.pinnedId(dir))
-            ?.let { Profiles.byId(this, it)?.name }
-        val sub = listOfNotNull(dur.ifEmpty { null }, shared, pcName?.let { "→ $it" }).joinToString("  ·  ")
-        val st = if (!Sessions.isUploaded(dir)) St.UNSENT else when (Sessions.remoteState(dir)) {
-            "waiting", "received" -> St.WAITING
-            "postponed" -> St.POSTPONED
-            "queued" -> St.QUEUED
-            "running" -> St.RUNNING
-            "done" -> St.DONE
-            "failed" -> St.FAILED
-            else -> St.SENT
-        }
-        return Row(title, sub, st, dir)
-    }
-
-    private fun renderList(rows: List<Row>) {
+    private fun renderList(rows: List<Row>, archiveCount: Int) {
         listBox.removeAllViews()
         listHead.visibility = if (rows.isEmpty()) View.GONE else View.VISIBLE
         rows.forEachIndexed { i, row ->
-            val item = card().apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(12), dp(12), dp(12))
-            }
-            val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            texts.addView(label(row.title, 15f, G.FG, G.SANS_MEDIUM))
-            if (row.sub.isNotEmpty()) texts.addView(label(row.sub, 12f, G.GRAY), lp(top = dp(4)))
-            item.addView(texts, lp(0, weight = 1f))
-            val chip = label(row.st.text, 12f, row.st.color, G.SANS_MEDIUM).apply {
-                setPadding(dp(10), dp(5), dp(10), dp(5))
-                background = rounded((row.st.color and 0x00FFFFFF) or 0x26000000, dpf(999f))
-            }
-            item.addView(chip, lp(LinearLayout.LayoutParams.WRAP_CONTENT))
-            if (row.st == St.UNSENT) {
-                item.background = ripple(rounded(G.BG1, dpf(18f)), dpf(18f))
-                item.setOnClickListener { sendNow() }
-            }
-            listBox.addView(item, lp(top = if (i == 0) 0 else dp(8)))
+            listBox.addView(Rows.view(this, row) {
+                Rows.openDetail(this, row, onChanged = { lastPoll = 0L }, onSend = { sendNow() })
+            }, lp(top = if (i == 0) 0 else dp(8)))
         }
+        archiveBtn.text = if (archiveCount > 0) "Archiv ($archiveCount)  ›" else "Archiv  ›"
     }
 
     // ------------------------------------------------------------------ akce
